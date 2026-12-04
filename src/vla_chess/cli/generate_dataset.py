@@ -328,6 +328,8 @@ def generate_funnel(
     board_yaw_jitter_deg: float = 0.0,
     dart: DartKnobs | None = None,
     shard: tuple[int, int] = (0, 1),
+    plan_seed: int | None = None,
+    rest_hold: float = 0.0,
 ) -> dict[str, object]:
     """Generate one kept episode per (move, seed slot) through the sample-then-filter funnel.
 
@@ -357,6 +359,10 @@ def generate_funnel(
         shard: `(i, n)` — generate only the slots whose index is `i` mod `n`, so `n` processes can
             split one pool. Slot indices, seeds and capture directories are the unsharded ones, so
             the shards' captures merge into a single dataset; the manifest is written per shard.
+        plan_seed: Seed every slot draws and plans its candidates from, so all slots of a move
+            attempt one grasp and placement and differ only by their DART noise; each slot plans
+            from its own seed when omitted.
+        rest_hold: Seconds every episode holds the arm still at rest after the move.
 
     Returns:
         The yield manifest: total slots, kept count, and per-move attempts/kept/reject tallies.
@@ -407,7 +413,13 @@ def generate_funnel(
             print(f"{head} sampling up to {knobs.attempts} candidates...", flush=True)
             started = time.monotonic()
             outcome = runner.run_funnel(
-                move, knobs, base_seed=base_seed, selection=selection, dart=dart
+                move,
+                knobs,
+                base_seed=base_seed,
+                plan_seed=plan_seed,
+                selection=selection,
+                dart=dart,
+                rest_hold=rest_hold,
             )
 
             stats.slots += 1
@@ -438,6 +450,8 @@ def generate_funnel(
         "kept": kept,
         "attempts_per_slot": knobs.attempts,
         "selection": selection.value,
+        "plan_seed": plan_seed,
+        "rest_hold": rest_hold,
         "board_xy_jitter": board_xy_jitter,
         "board_yaw_jitter_deg": board_yaw_jitter_deg,
         "dart": None if dart is None else asdict(dart),
@@ -561,6 +575,27 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help=f"candidates sampled per slot in --funnel mode (default {DEFAULT_ATTEMPTS})",
     )
     parser.add_argument(
+        "--moves",
+        type=parse_moves,
+        default=None,
+        help="with --funnel, the moves to demonstrate as 'source:target' pairs, e.g. d7:d6,e7:e6, "
+        "in place of the trained pool",
+    )
+    parser.add_argument(
+        "--plan-seed",
+        type=int,
+        default=None,
+        help="with --funnel, plan every slot from this one seed, so the slots of a move share one "
+        "grasp and placement and differ only by their DART noise; not with --diverse, whose "
+        "per-slot board poses give every slot its own plan",
+    )
+    parser.add_argument(
+        "--rest-hold",
+        type=float,
+        default=0.0,
+        help="with --funnel, seconds every episode holds the arm still at rest after the move",
+    )
+    parser.add_argument(
         "--one-step-only",
         action="store_true",
         help="restrict the --funnel pool to single-square pushes; drops the two-step moves so a "
@@ -669,6 +704,32 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def parse_moves(spec: str) -> list[tuple[str, str]]:
+    """Parse a move list like "g7:g6,d6:d5" into (source, target) pairs.
+
+    Args:
+        spec: Comma-separated `source:target` square pairs.
+
+    Returns:
+        The parsed pairs, in order.
+
+    Raises:
+        ValueError: If any item is not a single `source:target` pair.
+    """
+    moves: list[tuple[str, str]] = []
+    for item in spec.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        source, sep, target = item.partition(":")
+        if not sep or not source or not target:
+            raise ValueError(f"move {item!r} is not a 'source:target' pair, e.g. g7:g6")
+        moves.append((source, target))
+    if not moves:
+        raise ValueError(f"no moves parsed from {spec!r}")
+    return moves
+
+
 def _parse_shard(spec: str) -> tuple[int, int]:
     """Parse an 'i/n' shard spec, checking 0 <= i < n."""
     i, _, n = spec.partition("/")
@@ -691,6 +752,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.push and args.repo_id is None:
         print("--push requires --repo-id (the Hub repo to push to)", file=sys.stderr, flush=True)
         return 2
+    funnel_only = {
+        "--moves": args.moves is not None,
+        "--plan-seed": args.plan_seed is not None,
+        "--rest-hold": args.rest_hold != 0.0,
+    }
+    if not args.funnel and any(funnel_only.values()):
+        given = ", ".join(flag for flag, set_ in funnel_only.items() if set_)
+        print(f"{given} only apply with --funnel", file=sys.stderr, flush=True)
+        return 2
+    if args.diverse and args.plan_seed is not None:
+        print("--plan-seed cannot be combined with --diverse", file=sys.stderr, flush=True)
+        return 2
     captures_root = (
         args.captures
         if args.captures is not None
@@ -704,7 +777,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             tilt_jitter_deg=args.tilt_jitter,
             place_offset_radius=args.place_offset,
         )
-        moves = one_step_moves(EXP2_TRAINED_MOVES) if args.one_step_only else EXP2_TRAINED_MOVES
+        pool = EXP2_TRAINED_MOVES if args.moves is None else args.moves
+        moves = one_step_moves(pool) if args.one_step_only else pool
         instruction = SINGLE_PAWN_INSTRUCTION if args.single_task else None
         selection = CandidateSelection.RANDOM if args.diverse else CandidateSelection.FIRST
         manifest = generate_funnel(
@@ -729,6 +803,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 else None
             ),
             shard=_parse_shard(args.shard),
+            plan_seed=args.plan_seed,
+            rest_hold=args.rest_hold,
         )
         print(
             f"funnel kept {manifest['kept']}/{manifest['slots']} slots; "

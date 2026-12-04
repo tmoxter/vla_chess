@@ -57,10 +57,9 @@ from vla_chess.cli.eval_rollout import (
     _load_policy,
     _observation,
     _spec_for,
-    parse_moves,
     substeps_per_frame,
 )
-from vla_chess.cli.generate_dataset import EXP2_TRAINED_MOVES, one_step_moves
+from vla_chess.cli.generate_dataset import EXP2_TRAINED_MOVES, one_step_moves, parse_moves
 from vla_chess.control.done import DoneDetector
 from vla_chess.control.executor import Executor
 from vla_chess.control.planner import MoveSpec

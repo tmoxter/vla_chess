@@ -34,6 +34,7 @@ import mujoco
 from vla_chess.cli.generate_dataset import (
     SINGLE_PAWN_INSTRUCTION,
     build_specs,
+    parse_moves,
 )
 from vla_chess.control.executor import Executor, PlacementCheck
 from vla_chess.control.planner import MoveSpec
@@ -284,32 +285,6 @@ def write_mp4(frames: list[np.ndarray], path: Path, fps: float) -> bool:
         _log(f"ffmpeg failed: {result.stderr.decode(errors='replace')[-500:]}")
         return False
     return True
-
-
-def parse_moves(spec: str) -> list[tuple[str, str]]:
-    """Parse a batch move list like "g7:g6,d6:d5" into (source, target) pairs.
-
-    Args:
-        spec: Comma-separated `source:target` square pairs.
-
-    Returns:
-        The parsed pairs, in order.
-
-    Raises:
-        ValueError: If any item is not a single `source:target` pair.
-    """
-    moves: list[tuple[str, str]] = []
-    for item in spec.split(","):
-        item = item.strip()
-        if not item:
-            continue
-        source, sep, target = item.partition(":")
-        if not sep or not source or not target:
-            raise ValueError(f"move {item!r} is not a 'source:target' pair, e.g. g7:g6")
-        moves.append((source, target))
-    if not moves:
-        raise ValueError(f"no moves parsed from {spec!r}")
-    return moves
 
 
 def _artifact_path(out: Path, source: str, target: str) -> Path:

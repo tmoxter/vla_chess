@@ -20,6 +20,7 @@ from vla_chess.control.executor import (
     Executor,
 )
 from vla_chess.control.planner import ArmQpos, MoveSpec, Plan, PlanInfeasible, plan_move
+from vla_chess.control.recovery import hold_at_rest
 from vla_chess.control.sampling import SampleKnobs, plan_candidate, sample_candidates
 from vla_chess.dataset.observe import DEFAULT_FPS, Frame, ObservationRecorder
 from vla_chess.dataset.validate import Validation, infeasible, validate
@@ -280,8 +281,10 @@ class EpisodeRunner:
         knobs: SampleKnobs,
         *,
         base_seed: int = 0,
+        plan_seed: int | None = None,
         selection: CandidateSelection = CandidateSelection.FIRST,
         dart: DartKnobs | None = None,
+        rest_hold: float = 0.0,
     ) -> FunnelOutcome:
         """Sample candidates for one move, execute each, and record an accepted one.
 
@@ -301,11 +304,17 @@ class EpisodeRunner:
             knobs: The distribution the candidates are drawn from.
             base_seed: Seed of the move's first candidate; each attempt offsets from it, and the
                 random keep draw is taken from it too, so a slot is reproducible from its seed.
+            plan_seed: Seed the candidates are drawn, planned and kept from in place of
+                `base_seed`. Slots that share it on one board attempt identical plans and keep
+                the same one, so their episodes share one grasp and placement and differ only by
+                their DART noise, which stays seeded from `base_seed`.
             selection: Whether to keep the first accepted candidate or one drawn at random.
             dart: When set, the kept plan is recorded under injected action noise: draws are
                 dry-run (unrendered) until one still completes the move, and that same seeded
                 draw is then re-run with the cameras attached, under the same gates. None
                 records it clean and ungated.
+            rest_hold: Seconds every candidate holds the arm still at rest after its last leg,
+                judged and recorded as part of the move.
 
         Returns:
             The outcome: the recorded episode when a candidate placed the piece (None otherwise),
@@ -318,7 +327,8 @@ class EpisodeRunner:
             move, self._pieces, self._board_pose, self._survey_qpos
         )
         model, index = build_scene(description)
-        candidates = sample_candidates(move, knobs, base_seed, np.random.default_rng(base_seed))
+        draw_seed = base_seed if plan_seed is None else plan_seed
+        candidates = sample_candidates(move, knobs, draw_seed, np.random.default_rng(draw_seed))
         executor = Executor(model, index, control_hz=self._control_hz)
 
         attempts: list[Validation] = []
@@ -333,6 +343,7 @@ class EpisodeRunner:
             except PlanInfeasible:
                 attempts.append(infeasible(candidate))
                 continue
+            plan = hold_at_rest(plan, rest_hold)
             dry = executor.run(make_data(model, index), plan, ik_abort=TILTED_IK_ABORT)
             verdict = validate(candidate, quality, dry)
             attempts.append(verdict)
@@ -345,7 +356,7 @@ class EpisodeRunner:
         if not accepted:
             return FunnelOutcome(episode=None, attempts=tuple(attempts))
 
-        kept = select_kept(accepted, selection, np.random.default_rng(base_seed))
+        kept = select_kept(accepted, selection, np.random.default_rng(draw_seed))
 
         def noise_for(draw: int) -> ActionNoise | None:
             if dart is None:
