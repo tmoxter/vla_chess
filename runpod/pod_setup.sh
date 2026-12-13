@@ -10,7 +10,7 @@ set -euo pipefail
 # (HUB_PUSH=false); WANDB_API_KEY is optional.
 
 VENV="${VENV:-/root/vla-venv}"
-CUDA_INDEX="${CUDA_INDEX:-https://download.pytorch.org/whl/cu124}"
+CUDA_INDEX="${CUDA_INDEX:-https://download.pytorch.org/whl/cu126}"
 TMUX_SESSION="${TMUX_SESSION:-train}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -31,9 +31,13 @@ export PATH="${HOME}/.local/bin:${PATH}"
 echo ">> create py3.12 venv at ${VENV} (kept if it exists, so a second launch reuses it)"
 uv venv --python 3.12 --allow-existing "${VENV}"
 
+# lerobot 0.6.1 needs torch >= 2.7, and an unpinned install lets it pull PyPI's newest torch, built
+# for a CUDA that hosts on a 12.4 driver cannot run. torch 2.9 from the cu126 index runs on those
+# drivers and newer ones, and torchcodec 0.8 is the release built against torch 2.9.
 echo ">> install CUDA torch stack from ${CUDA_INDEX}"
 uv pip install --python "${VENV}/bin/python" \
-  --index-url "${CUDA_INDEX}" torch torchvision torchcodec
+  --index-url "${CUDA_INDEX}" "torch==2.9.1" "torchvision==0.24.1"
+uv pip install --python "${VENV}/bin/python" "torchcodec==0.8.1"
 
 # Pin lerobot to the exact version the datagen/eval pixi envs are solved against (pyproject.toml):
 # the dataset written locally carries lerobot 0.6.1's v3.0 layout, so training must read it with
@@ -85,10 +89,27 @@ if [[ "${LAUNCH:-train}" == "dsrl" ]]; then
   exit 0
 fi
 
+# huggingface_hub's xet transfer has stalled at 0 KB/s on some hosts while plain HTTP to the same
+# file ran at full speed, so the weights training starts from are fetched over HTTP up front and
+# training then runs offline against the local cache whenever it reads a dataset on disk and pushes
+# nothing.
+BASE_POLICY="${POLICY_PATH:-lerobot/smolvla_base}"
+echo ">> prefetch the VLM and ${BASE_POLICY} over plain HTTP"
+HF_HUB_DISABLE_XET=1 "${VENV}/bin/hf" download HuggingFaceTB/SmolVLM2-500M-Video-Instruct \
+  --exclude "onnx/*" >/dev/null
+if [[ ! -d "${BASE_POLICY}" ]]; then
+  HF_HUB_DISABLE_XET=1 "${VENV}/bin/hf" download "${BASE_POLICY}" >/dev/null
+fi
+
+HUB_OFFLINE=0
+if [[ -n "${DATASET_ROOT:-}" && "${HUB_PUSH:-true}" == "false" ]]; then
+  HUB_OFFLINE=1
+fi
+
 echo ">> launch training in tmux session '${TMUX_SESSION}'"
 chmod +x "${HERE}/train.sh"
 VENV="${VENV}" tmux new-session -d -s "${TMUX_SESSION}" \
-  "WANDB_API_KEY='${WANDB_API_KEY:-}' VENV='${VENV}' \
+  "HF_HUB_OFFLINE=${HUB_OFFLINE} HF_HUB_DISABLE_XET=1 WANDB_API_KEY='${WANDB_API_KEY:-}' VENV='${VENV}' \
 DATASET_REPO_ID='${DATASET_REPO_ID:-}' POLICY_REPO_ID='${POLICY_REPO_ID:-}' \
 STEPS='${STEPS:-}' SAVE_FREQ='${SAVE_FREQ:-}' BATCH_SIZE='${BATCH_SIZE:-}' \
 JOB_NAME='${JOB_NAME:-}' OUTPUT_DIR='${OUTPUT_DIR:-}' METRICS_DIR='${METRICS_DIR:-}' \
