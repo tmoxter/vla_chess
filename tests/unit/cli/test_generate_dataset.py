@@ -1,20 +1,33 @@
+from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from vla_chess.cli import generate_dataset
 from vla_chess.control.planner import MoveSpec
 from vla_chess.control.sampling import SampleKnobs
-from vla_chess.dataset.episode import FunnelOutcome
+from vla_chess.dataset.episode import EpisodeRunner, FunnelOutcome
+from vla_chess.sim.positions import NeighbourKnobs, pawns_position, random_board
 
 
-def _record_funnel_calls(
-    monkeypatch: pytest.MonkeyPatch,
-) -> list[tuple[str, int, int | None, float]]:
-    seen: list[tuple[str, int, int | None, float]] = []
+@dataclass(frozen=True)
+class _FunnelCall:
+    move: str
+    base_seed: int
+    plan_seed: int | None
+    rest_hold: float
+    board: tuple[str, ...]
+    instruction: str
+    offsets: tuple[tuple[float, float], ...]
+    pieces: tuple[tuple[str, str, str], ...]
+
+
+def _record_funnel_calls(monkeypatch: pytest.MonkeyPatch) -> list[_FunnelCall]:
+    seen: list[_FunnelCall] = []
 
     def fake_run_funnel(
-        self: object,
+        self: EpisodeRunner,
         move: MoveSpec,
         knobs: SampleKnobs,
         *,
@@ -23,7 +36,18 @@ def _record_funnel_calls(
         rest_hold: float = 0.0,
         **_: object,
     ) -> FunnelOutcome:
-        seen.append((f"{move.source}{move.target}", base_seed, plan_seed, rest_hold))
+        seen.append(
+            _FunnelCall(
+                move=f"{move.source}{move.target}",
+                base_seed=base_seed,
+                plan_seed=plan_seed,
+                rest_hold=rest_hold,
+                board=tuple(p.square for p in self._pieces),
+                instruction=move.instruction(),
+                offsets=tuple(p.offset for p in self._pieces),
+                pieces=tuple((p.square, p.piece_type.value, p.color.value) for p in self._pieces),
+            )
+        )
         return FunnelOutcome(episode=None, attempts=())
 
     monkeypatch.setattr(generate_dataset.EpisodeRunner, "run_funnel", fake_run_funnel)
@@ -35,7 +59,7 @@ def test_every_slot_plans_from_its_own_seed_by_default(
 ) -> None:
     seen = _record_funnel_calls(monkeypatch)
     generate_dataset.generate_funnel([("d7", "d6")], 3, SampleKnobs(attempts=2), tmp_path, 0, 30.0)
-    assert seen == [("d7d6", 0, None, 0.0), ("d7d6", 2, None, 0.0), ("d7d6", 4, None, 0.0)]
+    assert [(c.base_seed, c.plan_seed) for c in seen] == [(0, None), (2, None), (4, None)]
 
 
 def test_a_plan_seed_is_shared_by_every_slot_while_the_base_seeds_differ(
@@ -43,9 +67,98 @@ def test_a_plan_seed_is_shared_by_every_slot_while_the_base_seeds_differ(
 ) -> None:
     seen = _record_funnel_calls(monkeypatch)
     generate_dataset.generate_funnel(
-        [("d7", "d6")], 3, SampleKnobs(attempts=2), tmp_path, 0, 30.0, plan_seed=11
+        [("d7", "d6")], 3, SampleKnobs(attempts=2), tmp_path, 0, 30.0, plan_seeds={("d7", "d6"): 11}
     )
-    assert seen == [("d7d6", 0, 11, 0.0), ("d7d6", 2, 11, 0.0), ("d7d6", 4, 11, 0.0)]
+    assert [(c.base_seed, c.plan_seed) for c in seen] == [(0, 11), (2, 11), (4, 11)]
+
+
+def test_each_move_plans_from_its_own_plan_seed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen = _record_funnel_calls(monkeypatch)
+    manifest = generate_dataset.generate_funnel(
+        [("d7", "d6"), ("e7", "e6")],
+        2,
+        SampleKnobs(attempts=1),
+        tmp_path,
+        0,
+        30.0,
+        plan_seeds={("d7", "d6"): 86, ("e7", "e6"): 5},
+    )
+    assert [(c.move, c.plan_seed) for c in seen] == [
+        ("d7d6", 86),
+        ("e7e6", 5),
+        ("d7d6", 86),
+        ("e7e6", 5),
+    ]
+    assert manifest["plan_seeds"] == {"d7->d6": 86, "e7->e6": 5}
+
+
+def test_every_move_stands_alone_on_its_board_by_default(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen = _record_funnel_calls(monkeypatch)
+    generate_dataset.generate_funnel(
+        [("d7", "d6"), ("e7", "e6")], 1, SampleKnobs(attempts=1), tmp_path, 0, 30.0
+    )
+    assert [c.board for c in seen] == [("d7",), ("e7",)]
+
+
+def test_a_shared_board_stands_every_pawn_in_every_episode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen = _record_funnel_calls(monkeypatch)
+    manifest = generate_dataset.generate_funnel(
+        [("d7", "d6"), ("e7", "e6")],
+        1,
+        SampleKnobs(attempts=1),
+        tmp_path,
+        0,
+        30.0,
+        board=pawns_position(["d7", "e7"]),
+    )
+    assert [c.board for c in seen] == [("d7", "e7"), ("d7", "e7")]
+    assert manifest["board"] == ["d7", "e7"]
+
+
+def test_the_label_phrases_each_episode(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    seen = _record_funnel_calls(monkeypatch)
+    generate_dataset.generate_funnel(
+        [("d7", "d6"), ("e7", "e6")],
+        1,
+        SampleKnobs(attempts=1),
+        tmp_path,
+        0,
+        30.0,
+        label=generate_dataset.square_instruction,
+    )
+    assert [c.instruction for c in seen] == [
+        "move the pawn from d7 to d6",
+        "move the pawn from e7 to e6",
+    ]
+
+
+def test_the_default_label_is_the_distance_phrasing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen = _record_funnel_calls(monkeypatch)
+    generate_dataset.generate_funnel([("d7", "d6")], 1, SampleKnobs(attempts=1), tmp_path, 0, 30.0)
+    assert [c.instruction for c in seen] == [generate_dataset.ONE_STEP_INSTRUCTION]
+
+
+def test_one_plan_seed_applies_to_every_move() -> None:
+    moves = [("d7", "d6"), ("e7", "e6")]
+    assert generate_dataset.plan_seeds_for(moves, [7]) == {("d7", "d6"): 7, ("e7", "e6"): 7}
+
+
+def test_plan_seeds_pair_with_the_moves_in_order() -> None:
+    moves = [("d7", "d6"), ("e7", "e6")]
+    assert generate_dataset.plan_seeds_for(moves, [86, 5]) == {("d7", "d6"): 86, ("e7", "e6"): 5}
+
+
+def test_plan_seeds_must_match_the_move_count() -> None:
+    with pytest.raises(ValueError):
+        generate_dataset.plan_seeds_for([("d7", "d6"), ("e7", "e6"), ("c7", "c6")], [1, 2])
 
 
 def test_parse_moves_reads_source_target_pairs_in_order() -> None:
@@ -63,15 +176,20 @@ def test_parse_moves_rejects_malformed_items(bad: str) -> None:
 
 
 def test_the_cli_restricts_the_funnel_to_the_moves_given() -> None:
-    args = generate_dataset.parse_args(["--funnel", "--moves", "d7:d6", "--plan-seed", "5"])
-    assert args.moves == [("d7", "d6")]
-    assert args.plan_seed == 5
+    args = generate_dataset.parse_args(
+        ["--funnel", "--moves", "d7:d6,e7:e6", "--plan-seed", "86,5", "--shared-board"]
+    )
+    assert args.moves == [("d7", "d6"), ("e7", "e6")]
+    assert args.plan_seed == [86, 5]
+    assert args.shared_board
 
 
 def test_the_cli_defaults_to_the_trained_pool_and_per_slot_plans() -> None:
     args = generate_dataset.parse_args(["--funnel"])
     assert args.moves is None
     assert args.plan_seed is None
+    assert not args.shared_board
+    assert not args.square_task
 
 
 def test_every_slot_holds_at_rest_for_the_hold_given(
@@ -81,7 +199,7 @@ def test_every_slot_holds_at_rest_for_the_hold_given(
     manifest = generate_dataset.generate_funnel(
         [("d7", "d6")], 2, SampleKnobs(attempts=1), tmp_path, 0, 30.0, rest_hold=2.0
     )
-    assert [hold for *_, hold in seen] == [2.0, 2.0]
+    assert [c.rest_hold for c in seen] == [2.0, 2.0]
     assert manifest["rest_hold"] == 2.0
 
 
@@ -91,7 +209,20 @@ def test_every_slot_holds_at_rest_for_the_hold_given(
         ["--moves", "d7:d6"],
         ["--plan-seed", "3"],
         ["--rest-hold", "2"],
+        ["--shared-board"],
+        ["--square-task"],
+        ["--piece-jitter", "0.006"],
+        ["--funnel", "--piece-jitter", "-0.001"],
+        ["--neighbours"],
+        ["--funnel", "--neighbours", "--shared-board"],
+        ["--funnel", "--near-probability", "0.5"],
+        ["--funnel", "--far-max", "3"],
+        ["--funnel", "--neighbours", "--near-probability", "1.5"],
+        ["--funnel", "--neighbours", "--far-max", "-1"],
         ["--funnel", "--diverse", "--plan-seed", "3"],
+        ["--funnel", "--single-task", "--square-task"],
+        ["--funnel", "--moves", "d7:d6,e7:e6", "--plan-seed", "1,2,3"],
+        ["--funnel", "--plan-seed", "1,2"],
     ],
 )
 def test_the_cli_refuses_options_it_would_otherwise_ignore(
@@ -99,3 +230,137 @@ def test_the_cli_refuses_options_it_would_otherwise_ignore(
 ) -> None:
     assert generate_dataset.main(argv) == 2
     assert capsys.readouterr().err
+
+
+def test_pieces_stand_on_their_square_centres_by_default(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen = _record_funnel_calls(monkeypatch)
+    manifest = generate_dataset.generate_funnel(
+        [("d7", "d6")], 2, SampleKnobs(attempts=1), tmp_path, 0, 30.0
+    )
+    assert [c.offsets for c in seen] == [((0.0, 0.0),), ((0.0, 0.0),)]
+    assert manifest["piece_jitter"] == 0.0
+    assert manifest["piece_offsets"] == {}
+
+
+def test_piece_jitter_moves_every_piece_of_every_slot_inside_the_radius(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen = _record_funnel_calls(monkeypatch)
+    manifest = generate_dataset.generate_funnel(
+        [("d7", "d6"), ("e7", "e6")],
+        3,
+        SampleKnobs(attempts=1),
+        tmp_path,
+        0,
+        30.0,
+        board=pawns_position(["d7", "e7"]),
+        piece_jitter=0.006,
+    )
+    offsets = [offset for call in seen for offset in call.offsets]
+    assert all(0.0 < np.hypot(*offset) <= 0.006 for offset in offsets)
+    assert len(set(offsets)) == len(offsets)
+    assert manifest["piece_jitter"] == 0.006
+    assert manifest["piece_offsets"] == {
+        str(i): {
+            square: list(offset) for square, offset in zip(("d7", "e7"), call.offsets, strict=True)
+        }
+        for i, call in enumerate(seen)
+    }
+
+
+def test_piece_jitter_is_reproducible_from_the_master_seed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen = _record_funnel_calls(monkeypatch)
+    for root in ("a", "b"):
+        (tmp_path / root).mkdir()
+        generate_dataset.generate_funnel(
+            [("d7", "d6")], 2, SampleKnobs(attempts=1), tmp_path / root, 4, 30.0, piece_jitter=0.006
+        )
+    assert [c.offsets for c in seen[:2]] == [c.offsets for c in seen[2:]]
+
+
+def test_the_cli_reads_the_piece_jitter_in_metres() -> None:
+    assert (
+        generate_dataset.parse_args(["--funnel", "--piece-jitter", "0.006"]).piece_jitter == 0.006
+    )
+
+
+def test_neighbours_lay_out_each_slot_on_its_own_random_board(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen = _record_funnel_calls(monkeypatch)
+    knobs = NeighbourKnobs(near_probability=0.5, far_max=4)
+    manifest = generate_dataset.generate_funnel(
+        [("d7", "d6")], 3, SampleKnobs(attempts=1), tmp_path, 7, 30.0, neighbours=knobs
+    )
+    expected = [
+        random_board(
+            "d7",
+            "d6",
+            knobs,
+            np.random.default_rng([7, i, generate_dataset.NEIGHBOUR_STREAM]),
+        )
+        for i in range(3)
+    ]
+    assert [c.pieces for c in seen] == [
+        tuple((p.square, p.piece_type.value, p.color.value) for p in board) for board in expected
+    ]
+    assert len({c.pieces for c in seen}) == 3
+    assert manifest["neighbours"] == {"near_probability": 0.5, "far_max": 4}
+    assert manifest["layouts"] == {
+        str(i): [list(piece) for piece in c.pieces] for i, c in enumerate(seen)
+    }
+
+
+def test_neighbours_are_jittered_like_every_other_piece(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen = _record_funnel_calls(monkeypatch)
+    generate_dataset.generate_funnel(
+        [("d7", "d6")],
+        2,
+        SampleKnobs(attempts=1),
+        tmp_path,
+        0,
+        30.0,
+        neighbours=NeighbourKnobs(),
+        piece_jitter=0.006,
+    )
+    offsets = [offset for call in seen for offset in call.offsets]
+    assert len(offsets) > 2
+    assert all(0.0 < np.hypot(*offset) <= 0.006 for offset in offsets)
+
+
+def test_without_neighbours_the_manifest_records_no_layouts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _record_funnel_calls(monkeypatch)
+    manifest = generate_dataset.generate_funnel(
+        [("d7", "d6")], 1, SampleKnobs(attempts=1), tmp_path, 0, 30.0
+    )
+    assert manifest["neighbours"] is None
+    assert manifest["layouts"] == {}
+
+
+def test_neighbours_and_a_fixed_board_are_refused_together(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        generate_dataset.generate_funnel(
+            [("d7", "d6")],
+            1,
+            SampleKnobs(attempts=1),
+            tmp_path,
+            0,
+            30.0,
+            board=pawns_position(["d7"]),
+            neighbours=NeighbourKnobs(),
+        )
+
+
+def test_the_cli_reads_the_neighbour_knobs() -> None:
+    args = generate_dataset.parse_args(
+        ["--funnel", "--neighbours", "--near-probability", "0.3", "--far-max", "5"]
+    )
+    assert (args.neighbours, args.near_probability, args.far_max) == (True, 0.3, 5)

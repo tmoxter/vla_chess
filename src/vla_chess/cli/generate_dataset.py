@@ -15,7 +15,7 @@ import shutil
 import sys
 import time
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
@@ -38,7 +38,13 @@ from vla_chess.dataset.episode import (
     git_engine_version,
 )
 from vla_chess.dataset.observe import DEFAULT_FPS
-from vla_chess.sim.positions import single_pawn_position
+from vla_chess.sim.positions import (
+    NeighbourKnobs,
+    jitter_pieces,
+    pawns_position,
+    random_board,
+    single_pawn_position,
+)
 from vla_chess.sim.scene import DEFAULT_BOARD_POSE, PiecePlacement, PieceType
 
 if TYPE_CHECKING:
@@ -57,6 +63,12 @@ WORKING_MOVES: Final = (("c7", "c6"), ("d7", "d6"), ("e7", "e6"), ("f7", "f6"))
 # a single pawn on the board there is nothing to disambiguate it from, so the task is the push
 # itself; the squares still cycle through WORKING_MOVES so "forward" is not tied to one file.
 SINGLE_PAWN_INSTRUCTION: Final = "move the pawn one field forward"
+
+# Seed-sequence entry that keeps a slot's piece offsets independent of its board-pose draw.
+PIECE_JITTER_STREAM: Final = 1
+
+# Seed-sequence entry that keeps a slot's random board layout independent of its other draws.
+NEIGHBOUR_STREAM: Final = 2
 
 # Exp 2 distance-specific labels. Image + state alone can't tell a one- from a two-square push from
 # the same start, so the distance has to ride in the language — which also probes grounding.
@@ -143,6 +155,48 @@ def forward_instruction(source: str, target: str) -> str:
     if distance == 2:
         return TWO_STEP_INSTRUCTION
     raise ValueError(f"{source}->{target} is neither a one- nor two-square push")
+
+
+def square_instruction(source: str, target: str) -> str:
+    """Phrase a pawn move by its start and destination squares.
+
+    Args:
+        source: Algebraic start square, e.g. "d7".
+        target: Algebraic destination square, e.g. "d6".
+
+    Returns:
+        The instruction naming both squares, which tells apart pawns standing on one board.
+    """
+    return f"move the pawn from {source} to {target}"
+
+
+def plan_seeds_for(
+    moves: Sequence[tuple[str, str]], seeds: Sequence[int]
+) -> dict[tuple[str, str], int]:
+    """Pair plan seeds with the moves they plan.
+
+    Args:
+        moves: The (source, target) moves, in order.
+        seeds: One seed shared by every move, or one seed per move in the order of `moves`.
+
+    Returns:
+        Each move's plan seed, keyed by its (source, target) pair.
+
+    Raises:
+        ValueError: If there is more than one seed and their count differs from the move count.
+    """
+    if len(seeds) == 1:
+        return {move: seeds[0] for move in moves}
+    if len(seeds) != len(moves):
+        raise ValueError(
+            f"{len(seeds)} plan seeds for {len(moves)} moves; give one or one per move"
+        )
+    return dict(zip(moves, seeds, strict=True))
+
+
+def _single_task_instruction(source: str, target: str) -> str:
+    """Return the constant single-task instruction, whatever the move."""
+    return SINGLE_PAWN_INSTRUCTION
 
 
 def one_step_moves(moves: Sequence[tuple[str, str]]) -> list[tuple[str, str]]:
@@ -322,14 +376,17 @@ def generate_funnel(
     captures_root: Path,
     master_seed: int,
     fps: float,
-    instruction: str | None = None,
+    label: Callable[[str, str], str] = forward_instruction,
     selection: CandidateSelection = CandidateSelection.FIRST,
     board_xy_jitter: float = 0.0,
     board_yaw_jitter_deg: float = 0.0,
     dart: DartKnobs | None = None,
     shard: tuple[int, int] = (0, 1),
-    plan_seed: int | None = None,
+    plan_seeds: Mapping[tuple[str, str], int] | None = None,
     rest_hold: float = 0.0,
+    board: Sequence[PiecePlacement] | None = None,
+    piece_jitter: float = 0.0,
+    neighbours: NeighbourKnobs | None = None,
 ) -> dict[str, object]:
     """Generate one kept episode per (move, seed slot) through the sample-then-filter funnel.
 
@@ -348,8 +405,7 @@ def generate_funnel(
         captures_root: Directory the per-episode captures are written under.
         master_seed: Base seed; slot i draws candidates from `master_seed + i * knobs.attempts`.
         fps: Capture frame rate.
-        instruction: Constant task label to stamp on every kept episode, overriding the
-            distance-specific default; the one-/two-field phrasing is kept when omitted.
+        label: Phrases a move's task string from its source and target squares.
         selection: Whether each slot keeps the first accepted candidate or one at random.
         board_xy_jitter: Largest per-slot board-centre offset per planar axis, metres; zero
             pins every slot to the nominal board pose.
@@ -359,19 +415,35 @@ def generate_funnel(
         shard: `(i, n)` — generate only the slots whose index is `i` mod `n`, so `n` processes can
             split one pool. Slot indices, seeds and capture directories are the unsharded ones, so
             the shards' captures merge into a single dataset; the manifest is written per shard.
-        plan_seed: Seed every slot draws and plans its candidates from, so all slots of a move
-            attempt one grasp and placement and differ only by their DART noise; each slot plans
-            from its own seed when omitted.
+        plan_seeds: Seed each move's slots draw and plan their candidates from, keyed by the
+            (source, target) move, so all slots of a move attempt one grasp and placement and
+            differ only by their DART noise; a move absent from it plans every slot from that
+            slot's own seed.
         rest_hold: Seconds every episode holds the arm still at rest after the move.
+        board: Layout every episode starts from; each move's pawn alone on the board when
+            omitted. It must carry a pawn on every move's source square.
+        piece_jitter: Largest distance a piece stands from its square centre, metres. Each slot
+            draws its own offset for every piece, reproducibly from `master_seed` and the slot
+            index, and the expert grasps the moved piece where it stands; zero centres them all.
+        neighbours: When set, each slot lays out its own random board around its move, drawn
+            reproducibly from `master_seed` and the slot index; the layouts are recorded in the
+            manifest. Not with `board`.
 
     Returns:
         The yield manifest: total slots, kept count, and per-move attempts/kept/reject tallies.
+
+    Raises:
+        ValueError: If both `board` and `neighbours` are given.
     """
+    if board is not None and neighbours is not None:
+        raise ValueError("a fixed board and random neighbours are two layouts; pick one")
     engine_version = git_engine_version()
     total = seeds * len(moves)
     kept = 0
     per_move: dict[str, MoveYield] = {}
     reason_totals: Counter[str] = Counter()
+    piece_offsets: dict[str, dict[str, list[float]]] = {}
+    layouts: dict[str, list[list[str]]] = {}
     index = 0
     for slot in range(seeds):
         for source, target in moves:
@@ -390,9 +462,7 @@ def generate_funnel(
                 source=source,
                 target=target,
                 piece_type=PieceType.PAWN,
-                instruction_override=(
-                    instruction if instruction is not None else forward_instruction(source, target)
-                ),
+                instruction_override=label(source, target),
             )
             board_pose = (
                 sample_board_pose(
@@ -403,9 +473,28 @@ def generate_funnel(
                 if board_xy_jitter > 0.0 or board_yaw_jitter_deg > 0.0
                 else DEFAULT_BOARD_POSE
             )
+            if neighbours is not None:
+                layout = random_board(
+                    source,
+                    target,
+                    neighbours,
+                    np.random.default_rng([master_seed, index, NEIGHBOUR_STREAM]),
+                )
+                layouts[str(index)] = [
+                    [p.square, p.piece_type.value, p.color.value] for p in layout
+                ]
+            else:
+                layout = single_pawn_position(source) if board is None else tuple(board)
+            pieces = jitter_pieces(
+                layout,
+                piece_jitter,
+                np.random.default_rng([master_seed, index, PIECE_JITTER_STREAM]),
+            )
+            if piece_jitter > 0.0:
+                piece_offsets[str(index)] = {p.square: list(p.offset) for p in pieces}
             runner = EpisodeRunner(
                 fps=fps,
-                pieces=single_pawn_position(source),
+                pieces=pieces,
                 board_pose=board_pose,
                 engine_version=engine_version,
             )
@@ -416,7 +505,7 @@ def generate_funnel(
                 move,
                 knobs,
                 base_seed=base_seed,
-                plan_seed=plan_seed,
+                plan_seed=None if plan_seeds is None else plan_seeds.get((source, target)),
                 selection=selection,
                 dart=dart,
                 rest_hold=rest_hold,
@@ -450,10 +539,19 @@ def generate_funnel(
         "kept": kept,
         "attempts_per_slot": knobs.attempts,
         "selection": selection.value,
-        "plan_seed": plan_seed,
+        "plan_seeds": (
+            None
+            if plan_seeds is None
+            else {f"{s}->{t}": seed for (s, t), seed in plan_seeds.items()}
+        ),
         "rest_hold": rest_hold,
+        "board": None if board is None else [placement.square for placement in board],
         "board_xy_jitter": board_xy_jitter,
         "board_yaw_jitter_deg": board_yaw_jitter_deg,
+        "piece_jitter": piece_jitter,
+        "piece_offsets": piece_offsets,
+        "neighbours": None if neighbours is None else asdict(neighbours),
+        "layouts": layouts,
         "dart": None if dart is None else asdict(dart),
         "dart_phase_gains": (
             None if dart is None else {ph.value: list(g) for ph, g in DART_PHASE_GAINS.items()}
@@ -566,7 +664,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="sample-then-filter mode: for each move in the Exp 2 pool, sample tilted-grasp "
         "candidates and keep the first that physically places the piece, repeated --seeds slots. "
-        "Uses the relaxed tilted IK abort and writes a yield manifest. Single-pawn boards.",
+        "Uses the relaxed tilted IK abort and writes a yield manifest. Single-pawn boards unless "
+        "--shared-board.",
     )
     parser.add_argument(
         "--attempts",
@@ -583,11 +682,51 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--plan-seed",
-        type=int,
+        type=parse_seeds,
         default=None,
-        help="with --funnel, plan every slot from this one seed, so the slots of a move share one "
-        "grasp and placement and differ only by their DART noise; not with --diverse, whose "
-        "per-slot board poses give every slot its own plan",
+        help="with --funnel, plan every slot of a move from one seed, so the slots of a move share "
+        "one grasp and placement and differ only by their DART noise: one seed for every move, or "
+        "a comma-separated seed per --moves entry, e.g. 86,5; not with --diverse, whose per-slot "
+        "board poses give every slot its own plan",
+    )
+    parser.add_argument(
+        "--shared-board",
+        action="store_true",
+        help="with --funnel, stand a pawn on every move's source square in every episode, so the "
+        "task text alone says which pawn to move; pair it with --square-task",
+    )
+    parser.add_argument(
+        "--piece-jitter",
+        type=float,
+        default=0.0,
+        help="with --funnel, stand every piece up to this many metres off its square centre, drawn "
+        "per slot; the expert grasps the pawn where it stands. 0 (default) centres every piece.",
+    )
+    parser.add_argument(
+        "--neighbours",
+        action="store_true",
+        help="with --funnel, lay out every slot on its own random board around its move; not with "
+        "--shared-board",
+    )
+    parser.add_argument(
+        "--near-probability",
+        type=float,
+        default=NeighbourKnobs.near_probability,
+        help="with --neighbours, chance that each square touching the move holds a piece "
+        f"(default {NeighbourKnobs.near_probability})",
+    )
+    parser.add_argument(
+        "--far-max",
+        type=int,
+        default=NeighbourKnobs.far_max,
+        help="with --neighbours, most further pieces on the rest of the board "
+        f"(default {NeighbourKnobs.far_max})",
+    )
+    parser.add_argument(
+        "--square-task",
+        action="store_true",
+        help='with --funnel, label every episode by its squares ("move the pawn from d7 to d6") '
+        "instead of the distance-specific label",
     )
     parser.add_argument(
         "--rest-hold",
@@ -730,6 +869,24 @@ def parse_moves(spec: str) -> list[tuple[str, str]]:
     return moves
 
 
+def parse_seeds(spec: str) -> list[int]:
+    """Parse a seed list like "86,5" into integers.
+
+    Args:
+        spec: Comma-separated integer seeds.
+
+    Returns:
+        The parsed seeds, in order.
+
+    Raises:
+        ValueError: If an item is not an integer or no seed is given.
+    """
+    seeds = [int(item) for item in spec.split(",") if item.strip()]
+    if not seeds:
+        raise ValueError(f"no seeds parsed from {spec!r}")
+    return seeds
+
+
 def _parse_shard(spec: str) -> tuple[int, int]:
     """Parse an 'i/n' shard spec, checking 0 <= i < n."""
     i, _, n = spec.partition("/")
@@ -756,6 +913,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--moves": args.moves is not None,
         "--plan-seed": args.plan_seed is not None,
         "--rest-hold": args.rest_hold != 0.0,
+        "--shared-board": args.shared_board,
+        "--square-task": args.square_task,
+        "--piece-jitter": args.piece_jitter != 0.0,
+        "--neighbours": args.neighbours,
     }
     if not args.funnel and any(funnel_only.values()):
         given = ", ".join(flag for flag, set_ in funnel_only.items() if set_)
@@ -763,6 +924,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     if args.diverse and args.plan_seed is not None:
         print("--plan-seed cannot be combined with --diverse", file=sys.stderr, flush=True)
+        return 2
+    neighbour_only = {
+        "--near-probability": args.near_probability != NeighbourKnobs.near_probability,
+        "--far-max": args.far_max != NeighbourKnobs.far_max,
+    }
+    if not args.neighbours and any(neighbour_only.values()):
+        given = ", ".join(flag for flag, set_ in neighbour_only.items() if set_)
+        print(f"{given} only apply with --neighbours", file=sys.stderr, flush=True)
+        return 2
+    if args.neighbours and args.shared_board:
+        print("--neighbours and --shared-board are two layouts; pick one", file=sys.stderr)
+        return 2
+    if not 0.0 <= args.near_probability <= 1.0 or args.far_max < 0:
+        print(
+            "--near-probability must lie in [0, 1] and --far-max be non-negative", file=sys.stderr
+        )
+        return 2
+    if args.piece_jitter < 0.0:
+        print("--piece-jitter must be non-negative", file=sys.stderr, flush=True)
+        return 2
+    if args.single_task and args.square_task:
+        print("--single-task and --square-task are two labels; pick one", file=sys.stderr)
+        return 2
+    pool = EXP2_TRAINED_MOVES if args.moves is None else args.moves
+    moves = one_step_moves(pool) if args.one_step_only else list(pool)
+    try:
+        plan_seeds = None if args.plan_seed is None else plan_seeds_for(moves, args.plan_seed)
+    except ValueError as error:
+        print(f"--plan-seed: {error}", file=sys.stderr, flush=True)
         return 2
     captures_root = (
         args.captures
@@ -777,9 +967,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             tilt_jitter_deg=args.tilt_jitter,
             place_offset_radius=args.place_offset,
         )
-        pool = EXP2_TRAINED_MOVES if args.moves is None else args.moves
-        moves = one_step_moves(pool) if args.one_step_only else pool
-        instruction = SINGLE_PAWN_INSTRUCTION if args.single_task else None
+        label: Callable[[str, str], str] = forward_instruction
+        if args.single_task:
+            label = _single_task_instruction
+        elif args.square_task:
+            label = square_instruction
         selection = CandidateSelection.RANDOM if args.diverse else CandidateSelection.FIRST
         manifest = generate_funnel(
             moves,
@@ -788,7 +980,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             captures_root,
             args.master_seed,
             args.fps,
-            instruction=instruction,
+            label=label,
             selection=selection,
             board_xy_jitter=args.board_xy_jitter if args.diverse else 0.0,
             board_yaw_jitter_deg=args.board_yaw_jitter if args.diverse else 0.0,
@@ -803,8 +995,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 else None
             ),
             shard=_parse_shard(args.shard),
-            plan_seed=args.plan_seed,
+            plan_seeds=plan_seeds,
             rest_hold=args.rest_hold,
+            board=(pawns_position([source for source, _ in moves]) if args.shared_board else None),
+            piece_jitter=args.piece_jitter,
+            neighbours=(
+                NeighbourKnobs(near_probability=args.near_probability, far_max=args.far_max)
+                if args.neighbours
+                else None
+            ),
         )
         print(
             f"funnel kept {manifest['kept']}/{manifest['slots']} slots; "

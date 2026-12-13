@@ -26,7 +26,7 @@ from vla_chess.dataset.observe import DEFAULT_FPS, Frame, ObservationRecorder
 from vla_chess.dataset.validate import Validation, infeasible, validate
 from vla_chess.grasp.solver import VerticalGraspSolver
 from vla_chess.sensor.render import CameraSpec, Renderer
-from vla_chess.sim.positions import starting_position
+from vla_chess.sim.positions import placement_on, starting_position
 from vla_chess.sim.scene import (
     BIRDS_EYE_ARM_QPOS,
     DEFAULT_BOARD_POSE,
@@ -300,7 +300,8 @@ class EpisodeRunner:
         this is what makes extra seeds diversify the data instead of duplicating it.
 
         Args:
-            move: The move to demonstrate, on the runner's board layout.
+            move: The move to demonstrate, on the runner's board layout. The grasp is aimed
+                at where the source piece stands, its in-square offset included.
             knobs: The distribution the candidates are drawn from.
             base_seed: Seed of the move's first candidate; each attempt offsets from it, and the
                 random keep draw is taken from it too, so a slot is reproducible from its seed.
@@ -330,6 +331,10 @@ class EpisodeRunner:
         draw_seed = base_seed if plan_seed is None else plan_seed
         candidates = sample_candidates(move, knobs, draw_seed, np.random.default_rng(draw_seed))
         executor = Executor(model, index, control_hz=self._control_hz)
+        source = index.board.placement_to_world(
+            placement_on(self._pieces, move.source), index.board_pose
+        )
+        grasp_xy = (float(source[0]), float(source[1]))
 
         attempts: list[Validation] = []
         accepted: list[Plan] = []
@@ -338,7 +343,13 @@ class EpisodeRunner:
             solver = VerticalGraspSolver(model, plan_data, index)
             try:
                 plan, quality = plan_candidate(
-                    candidate, model, plan_data, index, solver, max_tilt_deg=knobs.max_tilt_deg
+                    candidate,
+                    model,
+                    plan_data,
+                    index,
+                    solver,
+                    max_tilt_deg=knobs.max_tilt_deg,
+                    grasp_xy=grasp_xy,
                 )
             except PlanInfeasible:
                 attempts.append(infeasible(candidate))

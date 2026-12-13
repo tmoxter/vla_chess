@@ -1,8 +1,9 @@
 import numpy as np
 import pytest
 
+from vla_chess.control import sampling
 from vla_chess.control.planner import MoveSpec
-from vla_chess.control.sampling import SampleKnobs, sample_candidates
+from vla_chess.control.sampling import SampleKnobs, plan_candidate, sample_candidates
 from vla_chess.grasp.solver import MAX_TILT_DEG
 from vla_chess.sim.scene import PieceType
 
@@ -56,3 +57,38 @@ def test_sampling_is_reproducible_from_the_rng_seed() -> None:
 
 def test_the_default_tilt_cap_is_the_solver_cap() -> None:
     assert SampleKnobs().max_tilt_deg == MAX_TILT_DEG
+
+
+def test_plan_candidate_aims_the_grasp_at_the_given_point(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, object] = {}
+
+    def fake_plan(*args: object, **kwargs: object) -> tuple[None, None]:
+        seen.update(kwargs)
+        return None, None
+
+    monkeypatch.setattr(sampling, "plan_tilted_move", fake_plan)
+    candidate = sample_candidates(MOVE, SampleKnobs(attempts=1), 0, np.random.default_rng(0))[0]
+    plan_candidate(
+        candidate,
+        None,  # type: ignore[arg-type]
+        None,  # type: ignore[arg-type]
+        None,  # type: ignore[arg-type]
+        None,  # type: ignore[arg-type]
+        grasp_xy=(0.31, -0.02),
+    )
+    assert seen["grasp_xy"] == (0.31, -0.02)
+
+
+def test_plan_candidate_leaves_the_grasp_on_the_square_centre_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: dict[str, object] = {}
+
+    def fake_plan(*args: object, **kwargs: object) -> tuple[None, None]:
+        seen.update(kwargs)
+        return None, None
+
+    monkeypatch.setattr(sampling, "plan_tilted_move", fake_plan)
+    candidate = sample_candidates(MOVE, SampleKnobs(attempts=1), 0, np.random.default_rng(0))[0]
+    plan_candidate(candidate, None, None, None, None)  # type: ignore[arg-type]
+    assert seen["grasp_xy"] is None

@@ -122,6 +122,7 @@ def plan_candidate(
     index: SceneIndex,
     solver: VerticalGraspSolver,
     max_tilt_deg: float = MAX_TILT_DEG,
+    grasp_xy: tuple[float, float] | None = None,
 ) -> tuple[Plan, PlanQuality]:
     """Turn one candidate into a plan, applying its sampled lean and placement offset.
 
@@ -132,6 +133,8 @@ def plan_candidate(
         index: Name-to-id lookup for the scene.
         solver: IK to search with.
         max_tilt_deg: Largest lean off vertical any anchor may hold.
+        grasp_xy: World point in the board plane to grasp at, metres; the source square's centre
+            when omitted.
 
     Returns:
         The plan and the quality record of its anchors.
@@ -149,4 +152,5 @@ def plan_candidate(
         grasp_tilt_target_deg=candidate.grasp_tilt_target_deg,
         place_offset_xy=candidate.place_offset_xy,
         max_tilt_deg=max_tilt_deg,
+        grasp_xy=grasp_xy,
     )

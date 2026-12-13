@@ -1,9 +1,21 @@
 import argparse
 
+import numpy as np
 import pytest
 
-from vla_chess.cli.eval_metrics import sweep_moves
-from vla_chess.cli.generate_dataset import EXP2_TRAINED_MOVES, one_step_moves
+from vla_chess.cli.eval_metrics import (
+    displaced_pieces,
+    rollout_board,
+    sweep_board,
+    sweep_moves,
+    sweep_specs,
+)
+from vla_chess.cli.generate_dataset import (
+    EXP2_TRAINED_MOVES,
+    SINGLE_PAWN_INSTRUCTION,
+    one_step_moves,
+)
+from vla_chess.sim.positions import NeighbourKnobs, pawns_position, placement_on
 
 
 def _args(**overrides: object) -> argparse.Namespace:
@@ -43,3 +55,69 @@ def test_the_trained_one_step_pool_is_every_funnel_push_of_one_square() -> None:
 def test_the_moves_must_be_named_exactly_one_way(overrides: dict[str, object]) -> None:
     with pytest.raises(ValueError):
         sweep_moves(_args(**overrides))
+
+
+def test_sweep_specs_carry_the_single_task_instruction_by_default() -> None:
+    specs = sweep_specs([("d7", "d6"), ("e7", "e6")], square_task=False)
+    assert [s.instruction() for s in specs] == [SINGLE_PAWN_INSTRUCTION] * 2
+
+
+def test_sweep_specs_name_their_squares_under_the_square_task() -> None:
+    specs = sweep_specs([("d7", "d6"), ("e7", "e6")], square_task=True)
+    assert [(s.source, s.target) for s in specs] == [("d7", "d6"), ("e7", "e6")]
+    assert [s.instruction() for s in specs] == [
+        "move the pawn from d7 to d6",
+        "move the pawn from e7 to e6",
+    ]
+
+
+def test_a_sweep_board_is_the_lone_pawn_unless_shared() -> None:
+    assert sweep_board([("d7", "d6"), ("e7", "e6")], shared=False) is None
+
+
+def test_a_shared_sweep_board_stands_a_pawn_on_every_source() -> None:
+    board = sweep_board([("d7", "d6"), ("e7", "e6")], shared=True)
+    assert board is not None
+    assert [p.square for p in board] == ["d7", "e7"]
+
+
+def test_pieces_that_stayed_within_the_tolerance_are_not_displaced() -> None:
+    start = {"e7": np.zeros(3)}
+    assert displaced_pieces(start, {"e7": np.array([0.004, 0.0, 0.0])}, tolerance=0.005) == ()
+
+
+def test_pieces_that_moved_past_the_tolerance_are_displaced_in_order() -> None:
+    start = {"c7": np.zeros(3), "e7": np.zeros(3), "f7": np.zeros(3)}
+    now = {"c7": np.array([0.0, 0.02, 0.0]), "e7": np.zeros(3), "f7": np.array([0.0, 0.0, 0.01])}
+    assert displaced_pieces(start, now, tolerance=0.005) == ("c7", "f7")
+
+
+def test_a_rollout_board_without_jitter_is_the_sweep_board_or_the_lone_pawn() -> None:
+    assert rollout_board("d7", "d6", None, 0.0, 3) == pawns_position(["d7"])
+    shared = pawns_position(["d7", "e7"])
+    assert rollout_board("d7", "d6", shared, 0.0, 3) == shared
+
+
+def test_a_jittered_rollout_board_is_drawn_per_rollout_and_reproducible() -> None:
+    shared = pawns_position(["d7", "e7"])
+    first = rollout_board("d7", "d6", shared, 0.006, 3)
+    assert first == rollout_board("d7", "d6", shared, 0.006, 3)
+    assert first != rollout_board("d7", "d6", shared, 0.006, 4)
+    assert [p.square for p in first] == ["d7", "e7"]
+    assert all(0.0 < np.hypot(*p.offset) <= 0.006 for p in first)
+
+
+def test_a_rollout_board_with_neighbours_is_a_legal_layout_drawn_per_rollout() -> None:
+    knobs = NeighbourKnobs()
+    first = rollout_board("d7", "d6", None, 0.006, 3, neighbours=knobs)
+    assert first == rollout_board("d7", "d6", None, 0.006, 3, neighbours=knobs)
+    assert first != rollout_board("d7", "d6", None, 0.006, 4, neighbours=knobs)
+    assert len(first) > 3
+    assert placement_on(first, "d7").piece_type.value == "pawn"
+    assert "d6" not in {p.square for p in first}
+    assert all(0.0 < np.hypot(*p.offset) <= 0.006 for p in first)
+
+
+def test_a_rollout_board_refuses_neighbours_on_a_fixed_sweep_board() -> None:
+    with pytest.raises(ValueError):
+        rollout_board("d7", "d6", pawns_position(["d7"]), 0.0, 0, neighbours=NeighbourKnobs())

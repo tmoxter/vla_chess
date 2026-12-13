@@ -41,9 +41,10 @@ import json
 import math
 import os
 import time
-from dataclasses import asdict, dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import numpy as np
 
@@ -59,9 +60,14 @@ from vla_chess.cli.eval_rollout import (
     _spec_for,
     substeps_per_frame,
 )
-from vla_chess.cli.generate_dataset import EXP2_TRAINED_MOVES, one_step_moves, parse_moves
+from vla_chess.cli.generate_dataset import (
+    EXP2_TRAINED_MOVES,
+    one_step_moves,
+    parse_moves,
+    square_instruction,
+)
 from vla_chess.control.done import DoneDetector
-from vla_chess.control.executor import Executor
+from vla_chess.control.executor import MAX_BYSTANDER_DRIFT, Executor
 from vla_chess.control.planner import MoveSpec
 from vla_chess.dataset.episode import (
     WRIST_CAMERA,
@@ -74,10 +80,18 @@ from vla_chess.dataset.rollouts import RecordedRollout, rollout_path, save_rollo
 from vla_chess.dataset.takeover import HIGH_RELEASE, GripTrace, mid_air_releases
 from vla_chess.rl.env import LIFT_CLEARANCE_M
 from vla_chess.sensor.render import Renderer
-from vla_chess.sim.positions import single_pawn_position
+from vla_chess.sim.positions import (
+    NeighbourKnobs,
+    jitter_pieces,
+    pawns_position,
+    placement_on,
+    random_board,
+    single_pawn_position,
+)
 from vla_chess.sim.scene import (
     BIRDS_EYE_ARM_QPOS,
     DEFAULT_BOARD_POSE,
+    PiecePlacement,
     build_scene,
     make_data,
 )
@@ -147,6 +161,8 @@ class RolloutMetrics:
     tcp_disp_max: float
     done_frame: int | None  # frame the move became done on by `control.done`, None if never
     placed_at_done: bool  # the piece stood on the target, released, on that frame
+    displaced: tuple[str, ...]  # start squares of the other pieces moved past MAX_BYSTANDER_DRIFT
+    source_offset: tuple[float, float]  # the moved pawn's offset from its square centre, metres
 
 
 def wilson_interval(successes: int, total: int, z: float = 1.96) -> tuple[float, float, float]:
@@ -207,14 +223,115 @@ class _Reference:
     placed: bool
 
 
-def _build_move_scene(spec: MoveSpec) -> tuple[Any, Any, Any, Executor, int]:
-    """Build the lone-pawn scene for a move and its executor, as the policy rollout sees it.
+def displaced_pieces(
+    start: Mapping[str, np.ndarray], now: Mapping[str, np.ndarray], tolerance: float
+) -> tuple[str, ...]:
+    """List the pieces that moved further than a tolerance from where they started.
+
+    Args:
+        start: World position each piece started at, keyed by its start square.
+        now: World position of the same pieces now, keyed the same way.
+        tolerance: Largest distance a piece may have moved and still count as in place, metres.
+
+    Returns:
+        The start squares of the displaced pieces, in the order of `start`.
+    """
+    return tuple(
+        square
+        for square, origin in start.items()
+        if float(np.linalg.norm(np.asarray(now[square]) - origin)) > tolerance
+    )
+
+
+def sweep_specs(moves: Sequence[tuple[str, str]], square_task: bool) -> list[MoveSpec]:
+    """Build the move specs a sweep drives.
+
+    Args:
+        moves: The (source, target) moves, in the order rollouts cycle through them.
+        square_task: Label each move by its squares instead of the single-task instruction.
+
+    Returns:
+        One spec per move, carrying the instruction the policy is prompted with.
+    """
+    specs = [_spec_for(0, source, target) for source, target in moves]
+    if not square_task:
+        return specs
+    return [
+        replace(spec, instruction_override=square_instruction(spec.source, spec.target))
+        for spec in specs
+    ]
+
+
+def sweep_board(
+    moves: Sequence[tuple[str, str]], shared: bool
+) -> tuple[PiecePlacement, ...] | None:
+    """Choose the board layout a sweep's rollouts start from.
+
+    Args:
+        moves: The (source, target) moves the sweep drives.
+        shared: Stand a pawn on every move's source square in every rollout.
+
+    Returns:
+        The shared layout, or None for each move's pawn alone on the board.
+    """
+    return pawns_position([source for source, _ in moves]) if shared else None
+
+
+# Seed-sequence entry that keeps a rollout's random layout independent of its piece offsets.
+NEIGHBOUR_STREAM: Final = 2
+
+
+def rollout_board(
+    source: str,
+    target: str,
+    pieces: Sequence[PiecePlacement] | None,
+    jitter: float,
+    index: int,
+    neighbours: NeighbourKnobs | None = None,
+) -> tuple[PiecePlacement, ...]:
+    """Lay out the board one rollout starts from, its pieces jittered inside their squares.
+
+    Args:
+        source: Square of the pawn the rollout moves.
+        target: Square the rollout moves it to.
+        pieces: The sweep's layout; the pawn alone on `source` when None.
+        jitter: Largest distance a piece stands from its square centre, metres; zero centres them.
+        index: The rollout's index, which seeds its draws so a rollout's board is reproducible.
+        neighbours: When set, the rollout gets its own random layout around the move in place
+            of the sweep's layout.
+
+    Returns:
+        The layout, with every piece's offset drawn for this rollout.
+
+    Raises:
+        ValueError: If `neighbours` is given together with a sweep layout.
+    """
+    if neighbours is not None:
+        if pieces is not None:
+            raise ValueError("a sweep layout and random neighbours are two layouts; pick one")
+        base = random_board(
+            source, target, neighbours, np.random.default_rng([index, NEIGHBOUR_STREAM])
+        )
+    else:
+        base = single_pawn_position(source) if pieces is None else tuple(pieces)
+    return jitter_pieces(base, jitter, np.random.default_rng([index]))
+
+
+def _build_move_scene(
+    spec: MoveSpec, pieces: Sequence[PiecePlacement] | None = None
+) -> tuple[Any, Any, Any, Executor, int]:
+    """Build the scene for a move and its executor, as the policy rollout sees it.
+
+    Args:
+        spec: The move to build the scene for.
+        pieces: The board layout; the move's pawn alone on the board when None.
 
     Returns:
         The model, scene index, fresh data, an executor bound to them, and the body id of the
         piece being moved.
     """
-    pieces = single_pawn_position(spec.source)
+    if pieces is None:
+        pieces = single_pawn_position(spec.source)
     description = move_scene_description(spec, pieces, DEFAULT_BOARD_POSE, BIRDS_EYE_ARM_QPOS)
     model, index = build_scene(description)
     data = make_data(model, index)
@@ -223,7 +340,9 @@ def _build_move_scene(spec: MoveSpec) -> tuple[Any, Any, Any, Executor, int]:
     return model, index, data, executor, piece_body
 
 
-def expert_reference(spec: MoveSpec, fps: float, seed: int = 0) -> _Reference:
+def expert_reference(
+    spec: MoveSpec, fps: float, seed: int = 0, pieces: Sequence[PiecePlacement] | None = None
+) -> _Reference:
     """Run the scripted oracle for the move and distil the trace the policy is scored against.
 
     The scripted oracle on the default board — the scene a policy rollout of this move also runs
@@ -236,16 +355,19 @@ def expert_reference(spec: MoveSpec, fps: float, seed: int = 0) -> _Reference:
         spec: The move to generate the expert for.
         fps: Capture frame rate; sets the per-frame action trace used for replay and comparison.
         seed: Grasp-solver seed for this expert draw.
+        pieces: The board layout; the move's pawn alone on the board when None.
 
     Returns:
         The expert reference: resampled joint and TCP traces, its final piece pose, its per-frame
         action trace, and its own grasp/placement verdict.
     """
     runner = EpisodeRunner(
-        fps=fps, pieces=single_pawn_position(spec.source), engine_version=git_engine_version()
+        fps=fps,
+        pieces=single_pawn_position(spec.source) if pieces is None else pieces,
+        engine_version=git_engine_version(),
     )
     episode = runner.run(spec, seed=seed)
-    _, _, _, executor, _ = _build_move_scene(spec)
+    _, _, _, executor, _ = _build_move_scene(spec, pieces)
     states = np.stack([f.state for f in episode.frames])  # (F, 6)
     joints = states[:, :5]
     tcp = np.stack([executor.tcp_position(q) for q in joints])  # (F, 3)
@@ -279,6 +401,7 @@ def _drive_once(
     index_label: int,
     reference: _Reference | None,
     record: Path | None = None,
+    pieces: Sequence[PiecePlacement] | None = None,
 ) -> RolloutMetrics:
     """Drive one policy rollout of a move, logging grasp, placement and displacement.
 
@@ -296,13 +419,19 @@ def _drive_once(
             displacement and reports it as NaN.
         record: Directory to save the rollout's per-frame simulator snapshots under, as
             `rollout-<index>.npz`; nothing is saved when None.
+        pieces: The board layout; the move's pawn alone on the board when None.
 
     Returns:
         The rollout's grasp/placement/displacement metrics.
     """
     import torch
 
-    model, index, data, executor, piece_body = _build_move_scene(spec)
+    model, index, data, executor, piece_body = _build_move_scene(spec, pieces)
+    others = {
+        square: np.array(data.xpos[body], copy=True)
+        for square, body in index.piece_body_id.items()
+        if square != spec.source
+    }
     renderer = Renderer(model, [WRIST_CAMERA])
     surface = index.board.surface_height
     instruction = spec.instruction()
@@ -398,6 +527,12 @@ def _drive_once(
         tcp_disp_max=float(tcp_l2.max()),
         done_frame=done.done_frame,
         placed_at_done=placed_at_done,
+        displaced=displaced_pieces(
+            others,
+            {square: data.xpos[index.piece_body_id[square]] for square in others},
+            MAX_BYSTANDER_DRIFT,
+        ),
+        source_offset=((0.0, 0.0) if pieces is None else placement_on(pieces, spec.source).offset),
     )
 
 
@@ -417,6 +552,10 @@ def _init_worker(
     local_checkpoint: str | None,
     with_reference: bool,
     record: Path | None,
+    square_task: bool = False,
+    shared_board: bool = False,
+    piece_jitter: float = 0.0,
+    neighbours: NeighbourKnobs | None = None,
 ) -> None:
     """Load the policy once in this worker process and cache it with the moves it drives."""
     if local_checkpoint is not None:
@@ -429,7 +568,10 @@ def _init_worker(
         policy=policy,
         pre=pre,
         post=post,
-        specs=[_spec_for(episode, source, target) for source, target in moves],
+        specs=sweep_specs(moves, square_task),
+        pieces=sweep_board(moves, shared_board),
+        piece_jitter=piece_jitter,
+        neighbours=neighbours,
         references={},
         with_reference=with_reference,
         fps=fps,
@@ -451,7 +593,7 @@ def _run_index(index_label: int) -> RolloutMetrics:
     if w["with_reference"]:
         key = (spec.source, spec.target)
         if key not in w["references"]:
-            w["references"][key] = expert_reference(spec, w["fps"])
+            w["references"][key] = expert_reference(spec, w["fps"], pieces=w["pieces"])
         reference = w["references"][key]
     return _drive_once(
         w["policy"],
@@ -463,6 +605,14 @@ def _run_index(index_label: int) -> RolloutMetrics:
         index_label,
         reference,
         w["record"],
+        rollout_board(
+            spec.source,
+            spec.target,
+            w["pieces"],
+            w["piece_jitter"],
+            index_label,
+            w["neighbours"],
+        ),
     )
 
 
@@ -514,6 +664,14 @@ def run_policy_sweep(args: argparse.Namespace) -> dict[str, Any]:
         args.local_checkpoint,
         not args.no_reference,
         args.record_states,
+        args.square_task,
+        args.shared_board,
+        args.piece_jitter,
+        (
+            NeighbourKnobs(near_probability=args.near_probability, far_max=args.far_max)
+            if args.neighbours
+            else None
+        ),
     )
     started = time.monotonic()
     records: list[RolloutMetrics] = []
@@ -538,6 +696,12 @@ def run_policy_sweep(args: argparse.Namespace) -> dict[str, Any]:
     slipped_p, slipped_lo, slipped_hi = wilson_interval(sum(r.slipped_mid_air for r in records), n)
     done_p, done_lo, done_hi = wilson_interval(sum(r.done_frame is not None for r in records), n)
     at_done_p, at_done_lo, at_done_hi = wilson_interval(sum(r.placed_at_done for r in records), n)
+    displaced_p, displaced_lo, displaced_hi = wilson_interval(
+        sum(bool(r.displaced) for r in records), n
+    )
+    clean_p, clean_lo, clean_hi = wilson_interval(
+        sum(r.placed_at_done and not r.displaced for r in records), n
+    )
 
     def summary(values: list[float]) -> dict[str, float]:
         a = np.asarray(values)
@@ -561,6 +725,7 @@ def run_policy_sweep(args: argparse.Namespace) -> dict[str, Any]:
                 "placed": 0,
                 "opened_mid_air": 0,
                 "placed_at_done": 0,
+                "displaced_other": 0,
             },
         )
         tally["rollouts"] += 1
@@ -569,12 +734,21 @@ def run_policy_sweep(args: argparse.Namespace) -> dict[str, Any]:
         tally["placed"] += int(r.placed)
         tally["opened_mid_air"] += int(r.opened_mid_air)
         tally["placed_at_done"] += int(r.placed_at_done)
+        tally["displaced_other"] += int(bool(r.displaced))
 
     return {
         "mode": "policy_sweep",
         "move": ",".join(f"{s}->{t}" for s, t in moves),
         "per_move": per_move,
         "record_states": None if args.record_states is None else str(args.record_states),
+        "square_task": args.square_task,
+        "shared_board": args.shared_board,
+        "piece_jitter": args.piece_jitter,
+        "neighbours": (
+            {"near_probability": args.near_probability, "far_max": args.far_max}
+            if args.neighbours
+            else None
+        ),
         # A local checkpoint is loaded instead of the Hub repo, so the repo id and revision would
         # name a policy that was never scored.
         "repo_id": None if args.local_checkpoint else args.repo_id,
@@ -596,6 +770,9 @@ def run_policy_sweep(args: argparse.Namespace) -> dict[str, Any]:
         # a move that never got done within max_frames is a failure, as it would be on the arm.
         "done_rate": {"p": done_p, "ci95": [done_lo, done_hi]},
         "placement_at_done_rate": {"p": at_done_p, "ci95": [at_done_lo, at_done_hi]},
+        # Another piece on the board moved past MAX_BYSTANDER_DRIFT: knocked, or picked instead.
+        "displaced_other_rate": {"p": displaced_p, "ci95": [displaced_lo, displaced_hi]},
+        "clean_placement_at_done_rate": {"p": clean_p, "ci95": [clean_lo, clean_hi]},
         "terminal_to_target_m": summary([r.terminal_to_target_m for r in records]),
         "joint_disp_mean_rad": summary([r.joint_disp_mean for r in records]),
         "tcp_disp_mean_m": summary([r.tcp_disp_mean for r in records]),
@@ -699,6 +876,42 @@ def main() -> None:
         help="policy sweep over every one-step pawn push the funnel datasets train on",
     )
     parser.add_argument(
+        "--square-task",
+        action="store_true",
+        help='prompt each move by its squares ("move the pawn from d7 to d6") instead of the '
+        "single-task instruction",
+    )
+    parser.add_argument(
+        "--shared-board",
+        action="store_true",
+        help="stand a pawn on every swept move's source square in every rollout",
+    )
+    parser.add_argument(
+        "--piece-jitter",
+        type=float,
+        default=0.0,
+        help="stand every piece up to this many metres off its square centre, drawn per rollout "
+        "from its index; 0 (default) centres every piece",
+    )
+    parser.add_argument(
+        "--neighbours",
+        action="store_true",
+        help="start every rollout on its own random board around its move, drawn from its index; "
+        "needs --no-reference, not with --shared-board",
+    )
+    parser.add_argument(
+        "--near-probability",
+        type=float,
+        default=NeighbourKnobs.near_probability,
+        help="with --neighbours, chance that each square touching the move holds a piece",
+    )
+    parser.add_argument(
+        "--far-max",
+        type=int,
+        default=NeighbourKnobs.far_max,
+        help="with --neighbours, most further pieces on the rest of the board",
+    )
+    parser.add_argument(
         "--no-reference",
         action="store_true",
         help="skip the scripted expert reference; displacement metrics are reported as NaN",
@@ -745,6 +958,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.expert_baseline and (args.source is None or args.target is None):
         parser.error("--expert-baseline needs --source and --target")
+    if args.neighbours and (args.shared_board or not args.no_reference):
+        parser.error("--neighbours needs --no-reference and does not combine with --shared-board")
 
     report = run_expert_baseline(args) if args.expert_baseline else run_policy_sweep(args)
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -762,7 +977,8 @@ def main() -> None:
         print(
             f"=== grasp {g['p']:.1%} (95% CI {g['ci95'][0]:.1%}-{g['ci95'][1]:.1%}) | "
             f"placement {p['p']:.1%} (95% CI {p['ci95'][0]:.1%}-{p['ci95'][1]:.1%}) | "
-            f"placement at done {d['p']:.1%} (95% CI {d['ci95'][0]:.1%}-{d['ci95'][1]:.1%}) "
+            f"placement at done {d['p']:.1%} (95% CI {d['ci95'][0]:.1%}-{d['ci95'][1]:.1%}) | "
+            f"other piece displaced {report['displaced_other_rate']['p']:.1%} "
             f"over {report['rollouts']} rollouts ===",
             flush=True,
         )

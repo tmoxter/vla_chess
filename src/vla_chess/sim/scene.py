@@ -360,6 +360,9 @@ class PiecePlacement:
     square: str
     piece_type: PieceType
     color: PieceColor
+    # Where the piece stands relative to its square centre, metres along the files (a to h) and
+    # the ranks (1 to 8) of the board.
+    offset: tuple[float, float] = (0.0, 0.0)
 
 
 @dataclass(frozen=True)
@@ -469,6 +472,25 @@ class Board:
         )
         world_xy = _rotate2d(local, board.yaw) + np.array([board.x, board.y])
         return np.array([world_xy[0], world_xy[1], self._surface_height])
+
+    def placement_to_world(
+        self, placement: PiecePlacement, board: BoardPose
+    ) -> npt.NDArray[np.float64]:
+        """Place a piece's foot centre in the world, its in-square offset included.
+
+        Args:
+            placement: The piece, with its square and its offset from the square centre.
+            board: Where the board stands, supplying its centre, yaw and square pitch.
+
+        Returns:
+            Centre of the piece's foot on the board's top surface in the world frame, in metres.
+
+        Raises:
+            ValueError: If the placement's square is not on an 8x8 board.
+        """
+        centre = self.square_to_world(placement.square, board)
+        shift = _rotate2d(np.asarray(placement.offset, dtype=np.float64), board.yaw)
+        return np.array([centre[0] + shift[0], centre[1] + shift[1], centre[2]])
 
     def world_to_square(self, xyz: npt.ArrayLike, board: BoardPose) -> str | None:
         """Name the square a point stands over.
@@ -1153,7 +1175,7 @@ def build_scene(desc: SceneDescription) -> tuple[mujoco.MjModel, SceneIndex]:
 
     piece_body_names: dict[str, str] = {}
     for placement in desc.pieces:
-        pos = board.square_to_world(placement.square, board_pose)
+        pos = board.placement_to_world(placement, board_pose)
         name = f"piece_{placement.square}"
         _add_piece(worldbody, name, placement, pos)
         piece_body_names[placement.square] = name

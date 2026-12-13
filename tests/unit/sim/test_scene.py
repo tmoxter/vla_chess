@@ -288,3 +288,37 @@ class TestContactModel:
             model.actuator_forcerange[index.gripper_actuator_id],
             GRIPPER_TORQUE_FRACTION * vendored.actuator_forcerange[index.gripper_actuator_id],
         )
+
+
+class TestPlacementToWorld:
+    pose = BoardPose(0.3, 0.0, np.pi / 2, 0.05)
+
+    def test_a_centred_piece_stands_on_its_square_centre(self) -> None:
+        board = Board()
+        placement = PiecePlacement("d7", PieceType.PAWN, PieceColor.BLACK)
+        np.testing.assert_array_equal(
+            board.placement_to_world(placement, self.pose), board.square_to_world("d7", self.pose)
+        )
+
+    def test_the_offset_runs_along_the_files_and_ranks_of_the_turned_board(self) -> None:
+        board = Board()
+        centre = board.square_to_world("d7", self.pose)
+        toward_e = board.square_to_world("e7", self.pose) - centre
+        toward_8 = board.square_to_world("d8", self.pose) - centre
+        placement = PiecePlacement("d7", PieceType.PAWN, PieceColor.BLACK, offset=(0.01, -0.005))
+        np.testing.assert_allclose(
+            board.placement_to_world(placement, self.pose),
+            centre + 0.2 * toward_e - 0.1 * toward_8,
+            atol=1e-12,
+        )
+
+    def test_the_built_piece_stands_where_its_placement_puts_it(self) -> None:
+        placement = PiecePlacement("d7", PieceType.PAWN, PieceColor.BLACK, offset=(0.006, 0.004))
+        desc = SceneDescription(pieces=(placement,))
+        model, index = build_scene(desc)
+        data = mujoco.MjData(model)
+        mujoco.mj_forward(model, data)
+        expected = index.board.placement_to_world(placement, index.board_pose)
+        np.testing.assert_allclose(
+            data.xpos[index.piece_body_id["d7"]][:2], expected[:2], atol=1e-9
+        )
