@@ -11,10 +11,6 @@ forward: grasped, lifted, carried, placed and released, ending upright on `d6` w
 at the survey pose. What it took is the second half of this document; the first half is the four
 failures that came before it, kept because each one was invisible until the thing after it broke.
 
-Black, not white: the squares with a collision-free fingers-down pose are all on ranks 5-8
-(`assets/reference_grasps.json`), so a white pawn's `d2 -> d3` has no grasp pose at either end.
-The plan's Step 7 acceptance criterion still names `d2 -> d4`; that test cannot pass as written.
-
 ## Shape of the plan
 
 Ten legs: `survey_start approach descend grasp lift transport place release retreat survey_end`,
@@ -449,15 +445,12 @@ meant "would the real hand hit this", and until the split the two were the same 
 occlusion in `survey.framing`, which casts against the groups the renderer draws — a collision
 proxy blocking a camera ray is not an occlusion.
 
-### What it costs: the reference set, and what it settles
+### What it costs: the reference set
 
-`assets/reference_grasps.json` is re-solved at the corrected frame: 28 of 64 squares against the
-committed 30. The two lost are **`b5` and `g5`**, at the far edge of reach — and `d8`/`e8`, the
-black queen and king on their home squares, still solve. That is the question this document left
-open, answered the other way: the pinch site moved 12 mm *back* toward the wrist rather than 8 mm
-further out, because the fixed face it is measured from was never 11.6 mm inboard. `DEFAULT_BOARD_X`
-was pinned at 0.300 on d8/e8 being liftable there, and they are. The board has not moved and does
-not need to; nothing is waiting on a re-inspection.
+`assets/reference_grasps.json` is re-solved at the corrected frame. `d8`/`e8`, the black queen
+and king on their home squares, still solve at the committed board pose, so the board does not
+move and nothing is waiting on a re-inspection. The reference set is a near-vertical asset for
+analysis and rendering; what can actually be grasped is in `docs/grasp-poses.md`.
 
 ## Wrist roll is unconstrained, and the observation shows it
 

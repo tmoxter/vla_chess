@@ -24,18 +24,16 @@ placement against the current 0.300 one.
 
 What it is for: judging framing by eye. The birds-eye row is where the placement and the survey
 pose are judged together: all 64 squares are in frame with 6.2% of the half-frame to spare at
-the worst corner, against 6.0% at 0.280 and 1.0% at the retired 0.295 (see `grasp-poses.md`).
+the worst corner, against 6.0% at 0.280 and 1.0% at the retired 0.295.
 
 ## `back-rank-grasps.png`
 
 The reference grasps for c8, d8 and e8 at the scene's board pose, from the side, the front and
 above, jaws wide open.
 
-Those three because they are the ones the board distance was chosen for. d8 and e8 are the black
-queen and king on their home squares, directly in front of the shoulder, and the arm has to
-double back over itself to point the fingers down at them; c8 is the neighbouring square that
-was already accepted, so it is the control — d8 and e8 should read as the same kind of
-configuration, not as something more exotic.
+d8 and e8 are the black queen and king on their home squares, directly in front of the shoulder,
+where the arm doubles back over itself; c8 is the neighbouring square, as a control — d8 and e8
+should read as the same kind of configuration, not as something more exotic.
 
 Signed off at x = 0.295 on 2026-08-15, together with the placement itself. **Re-rendered at
 x = 0.300 on 2026-08-16 and awaiting a fresh sign-off** — first because the placement moved with

@@ -25,12 +25,9 @@ from vla_chess.sim.scene import (
 
 REFERENCE_GRASPS_PATH: Final = paths.ASSETS_DIR / "reference_grasps.json"
 
-# These grasps are solved at the scene's own board pose, not at a placement of their own. An
-# earlier revision solved them 2 cm further out, on the strength of a fingers-down sweep that
-# scored that distance two squares better; the cost was that the reference set silently did not
-# apply to a default scene, landing 20 mm off every square centre — under a piece's foot radius
-# of correct, and well past the 3 mm this module accepts. The scene pose is the one that was
-# confirmed by eye, so it wins, and the sweep now lives in docs/grasp-poses.md as history.
+# These grasps are solved at the scene's own board pose, not at a placement of their own: poses
+# solved at one board distance land ~20 mm off every square centre at another, under a piece's
+# foot radius of correct and well past the 3 mm this module accepts.
 REFERENCE_BOARD_POSE: Final = DEFAULT_BOARD_POSE
 
 # How far above the playing surface the TCP sits when closing on a piece: on the stem of every

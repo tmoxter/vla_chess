@@ -7,7 +7,7 @@ Source layout (`src/vla_chess/`):
 | Module | Responsibility |
 |---|---|
 | `sim/` | MuJoCo scene, board + pieces, start positions |
-| `grasp/` | minimum-tilt vertical grasp solver |
+| `grasp/` | minimum-tilt grasp solver |
 | `control/` | motion `planner` (IK/waypoints, tilted-move planning), `executor`, candidate `sampling` |
 | `dataset/` | `episode` funnel runner, observation `capture`, `validate`, LeRobot writer |
 | `sensor/` | camera rendering (osmesa CPU / EGL GPU) |

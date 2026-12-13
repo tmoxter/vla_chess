@@ -422,8 +422,8 @@ versa (see `implementation-plan-step-1.md` §4, "Board pose feasibility"). This 
 by picking a different offset: Step 4's `SpecSampler` checks `min_square_clearance` (and,
 once Step 5 exists, real IK feasibility) against each individual drawn `BoardPose` and
 resamples on failure, the same reject-and-resample pattern already used for distractor-square
-collisions and IK targets elsewhere in the plan. The nominal offset is set by the grasp
-constraints in `docs/grasp-poses.md` rather than by this sweep, and the full pitch/xy/yaw
+collisions and IK targets elsewhere in the plan. The nominal offset is the single board pose in
+`docs/grasp-poses.md` rather than a value from this sweep, and the full pitch/xy/yaw
 ranges are kept; only draws landing in this corner are rejected.
 """
 
@@ -482,11 +482,9 @@ convergence problem there is treated as a reason to re-tune Step 3/4 reachabilit
 to swap solvers.
 
 **Do not read the verdict below as a grasp count.** It is the loosest possible reading of
-"reachable": any orientation, no collision check, no piece on the square. Under the fingers-down
-constraint an actual grasp needs, with the starting position on the board and the arm required
-to clear itself, 30 of these 64 squares have a usable pose — see `docs/grasp-poses.md`, which is
-the authority on what can be picked up. The gap between the two numbers is not a contradiction;
-it is what this probe deliberately does not model.
+"reachable": any orientation, no collision check, no piece on the square. With tilted grasps
+capped at 45° off vertical, IK finds a pose on 50 of the 64 squares — see
+`docs/grasp-poses.md`, which is the authority on what can be picked up.
 
 **Both of those are still sim-only confirmations.** Every number this probe reports —
 table height, board offset from the arm base, square pitch — is a value chosen in

@@ -44,23 +44,16 @@ BOARD_BASE_RGBA: Final = (0.30, 0.20, 0.14, 1.0)
 LIGHT_SQUARE_RGBA: Final = (0.92, 0.88, 0.78, 1.0)
 DARK_SQUARE_RGBA: Final = (0.35, 0.24, 0.16, 1.0)
 
-# This offset is not a tuning parameter with a smooth optimum: it is pinned between two
-# constraints that close on it from opposite sides, and the gap between them is ~3 mm wide.
+# This offset is not a tuning parameter with a smooth optimum: everything solved, rendered and
+# recorded against the board assumes it, and the birds-eye survey view bounds it from above.
 #
-# From below, the arm's own body. Rank 8 is the rank nearest the arm, so d8 and e8 sit right in
-# front of the shoulder and the arm has to double back over itself to point the fingers down at
-# them. Below x = 0.298 every pose that reaches those two folds the hand back into the shoulder
-# or the upper arm, and the black queen and king cannot be lifted off their home squares (see
-# docs/grasp-poses.md). That floor moved out from 0.293 when the grasp frame moved to
-# `pinchframe`, which is what closed the old 0.293-0.297 window.
-#
-# From above, the birds-eye survey view. BIRDS_EYE_ARM_QPOS frames all 64 squares from a fixed
+# The ceiling: BIRDS_EYE_ARM_QPOS frames all 64 squares from a fixed
 # arm pose, so pushing the board out walks the far corners toward the edge of frame. That is a
 # property of the searched pose rather than of the arm: the pose committed at 0.295 ran out of
 # frame at 0.297, and re-running the search at 0.300 found one with more margin *and* better
 # visibility than the pose it replaced (`pixi run search-survey-pose`).
 #
-# Between those two bounds, 0.300 is where the scene was inspected by eye and signed off, on
+# 0.300 is where the scene was inspected by eye and signed off, on
 # 2026-08-15: the observation views and the back-rank grasps in `docs/reference-views/` are what
 # this board distance looks like, and the framing figures recorded in this module are what those
 # renders measure. `pixi run render-reference-views` regenerates them.

@@ -27,7 +27,7 @@ Every function and method gets one, with two exceptions:
 
 ```python
 def solve_square(square: str, prefer: Configuration | None = None) -> Pose:
-    """Solve a vertical grasp pose for a board square.
+    """Solve a grasp pose for a board square.
 
     Args:
         square: Algebraic square name, e.g. "e4".
@@ -64,7 +64,7 @@ actions between these interfaces.
 src/vla_chess/
   paths.py     asset root; every asset path resolves from here, never from a module's __file__
   sim/         the world: scene assembly, board/square geometry, contacts, starting positions
-  grasp/       the IK — vertical (fingers-down) grasp solving and the solved reference set
+  grasp/       the IK — tilted grasp solving and the solved reference set
   control/     planner (move -> waypoints) and executor (waypoints -> simulated motion)
   sensor/      what the policy sees: offscreen rendering
   dataset/     episode recording and training-trajectory production
@@ -108,12 +108,15 @@ Note that the arm is blind to ranks 7-8 and the a6/h6 corners at rest (46/64 squ
 frustum) — its own home ranks. That is a property of the seat, not a bug, and the policy is
 expected to move to see them.
 
-- **Grasps come in from straight above, and the finger axis is the site's local x.** The TCP
-  site's z axis is the gripper's roll, not its approach: constraining z and calling it
-  "top-down" selects side approaches. Use `grasp.VerticalGraspSolver` (or
-  `grasp.finger_axis_site_frame`) rather than writing a fresh orientation constraint. Reaching
-  the target is the easy half — screen candidate poses for collisions and restart, or the
-  solver will hand back a pose that reaches the square through the arm's own body.
+- **Grasps are tilted, and the finger axis is the site's local x.** Pieces are picked up at
+  whatever lean their square needs, set down slightly off vertical, and settle upright through
+  physics; fingers pointing straight down is not a requirement, and no square is ruled out for
+  lacking such a pose. Tilt is measured on the TCP site's x axis — its z axis is the gripper's
+  roll, and constraining z selects side approaches. Use `solve_min_tilt` (capped at
+  `MAX_TILT_DEG`) and the funnel in `control/sampling.py`, which keeps a candidate only when
+  physics places the piece. Screen candidate poses for collisions and restart, or the solver
+  will hand back a pose that reaches the square through the arm's own body. Coverage per square
+  is in `docs/grasp-poses.md`.
 - **A square has a continuum of grasps, so say which one you want.** The residual leaves
   `wrist_roll` free: every solution reaches the square equally well and they sit a half-turn
   apart, so taking the first acceptable one is a coin toss that a transit then pays for in
@@ -121,8 +124,7 @@ expected to move to see them.
   configuration the arm is coming from) to `solve`/`solve_square` anywhere a pose is solved for
   an arm that is already somewhere, and it returns the nearest acceptable pose that is not
   sitting on the roll stop. Judge a pose's headroom with `free_margin`, on roll alone: the other
-  four joints are pinned by the target, and `wrist_flex` is within 1.5 degrees of its stop in
-  every fingers-down pose over the home ranks. See `docs/trajectory.md`.
+  four joints are pinned by the target. See `docs/trajectory.md`.
 - **The hand is collided as slabs of its own meshes, and the two have to stay in step.** MuJoCo
   collides a mesh as one convex hull, and the fixed finger is an L whose hull fills the mouth a
   gripped piece occupies: the drawn finger stood 10.6 mm clear of a pawn the engine was holding,
@@ -143,14 +145,11 @@ expected to move to see them.
 - **There is exactly one board pose: `scene.DEFAULT_BOARD_POSE` (x = 0.300).** Everything
   solved against the board — the reference grasps above all — is solved against it, and a
   second board distance has already been in this tree once: reference poses from one distance
-  miss by ~20 mm at another, which looks right in a render and grips air. The value sits in a
-  ~4 mm window with a hard constraint on each side (d8/e8 self-collision below it, birds-eye
-  framing above it), so do not re-tune it against a reach or coverage count. It was signed off
-  by eye, and `pixi run render-reference-views` regenerates exactly what was looked at — if the
-  pose ever moves, re-inspect those and get the new ones signed off too. See
-  `docs/grasp-poses.md` and `docs/reference-views.md`. The d8/e8 argument for this distance was
-  made against a grasp frame since corrected twice, and it survives both: at the current frame
-  those two squares still solve, and the reference set's 28 of 64 loses `b5`/`g5` instead.
+  miss by ~20 mm at another, which looks right in a render and grips air. The birds-eye survey
+  pose bounds it from above, so do not re-tune it against a reach or coverage count. It was
+  signed off by eye, and `pixi run render-reference-views` regenerates exactly what was looked
+  at — if the pose ever moves, re-inspect those and get the new ones signed off too. See
+  `docs/grasp-poses.md` and `docs/reference-views.md`.
 
 ### Running `pixi run test-slow`
 
