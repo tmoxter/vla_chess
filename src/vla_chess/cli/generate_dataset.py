@@ -387,6 +387,7 @@ def generate_funnel(
     board: Sequence[PiecePlacement] | None = None,
     piece_jitter: float = 0.0,
     neighbours: NeighbourKnobs | None = None,
+    first_slot: int = 0,
 ) -> dict[str, object]:
     """Generate one kept episode per (move, seed slot) through the sample-then-filter funnel.
 
@@ -428,15 +429,21 @@ def generate_funnel(
         neighbours: When set, each slot lays out its own random board around its move, drawn
             reproducibly from `master_seed` and the slot index; the layouts are recorded in the
             manifest. Not with `board`.
+        first_slot: First slot to generate; the earlier slots are skipped. Each later slot is
+            generated exactly as in the full pool, under the same index and capture directory, so
+            the result extends a dataset holding the earlier slots.
 
     Returns:
-        The yield manifest: total slots, kept count, and per-move attempts/kept/reject tallies.
+        The yield manifest: slots generated, kept count, and per-move attempts/kept/reject tallies.
 
     Raises:
-        ValueError: If both `board` and `neighbours` are given.
+        ValueError: If both `board` and `neighbours` are given, or `first_slot` is not below
+            `seeds`.
     """
     if board is not None and neighbours is not None:
         raise ValueError("a fixed board and random neighbours are two layouts; pick one")
+    if not 0 <= first_slot < seeds:
+        raise ValueError(f"first slot {first_slot} must lie in [0, {seeds})")
     engine_version = git_engine_version()
     total = seeds * len(moves)
     kept = 0
@@ -444,8 +451,8 @@ def generate_funnel(
     reason_totals: Counter[str] = Counter()
     piece_offsets: dict[str, dict[str, list[float]]] = {}
     layouts: dict[str, list[list[str]]] = {}
-    index = 0
-    for slot in range(seeds):
+    index = first_slot * len(moves)
+    for slot in range(first_slot, seeds):
         for source, target in moves:
             name = f"{source}->{target}"
             stats = per_move.setdefault(name, MoveYield())
@@ -535,7 +542,8 @@ def generate_funnel(
             index += 1
 
     manifest: dict[str, object] = {
-        "slots": total,
+        "slots": (seeds - first_slot) * len(moves),
+        "first_slot": first_slot,
         "kept": kept,
         "attempts_per_slot": knobs.attempts,
         "selection": selection.value,
@@ -658,6 +666,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=int,
         default=DEFAULT_SEEDS,
         help=f"jittered repeats of the move pool when --move-pool is set (default {DEFAULT_SEEDS})",
+    )
+    parser.add_argument(
+        "--first-slot",
+        type=int,
+        default=0,
+        help="with --funnel, generate only the seed slots from this one on, indexed as in the full "
+        "pool, to extend a dataset that holds the earlier slots (default 0)",
     )
     parser.add_argument(
         "--funnel",
@@ -995,6 +1010,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 else None
             ),
             shard=_parse_shard(args.shard),
+            first_slot=args.first_slot,
             plan_seeds=plan_seeds,
             rest_hold=args.rest_hold,
             board=(pawns_position([source for source, _ in moves]) if args.shared_board else None),

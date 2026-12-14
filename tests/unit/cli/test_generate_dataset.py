@@ -94,6 +94,42 @@ def test_each_move_plans_from_its_own_plan_seed(
     assert manifest["plan_seeds"] == {"d7->d6": 86, "e7->e6": 5}
 
 
+def test_a_first_slot_generates_only_the_later_slots_exactly_as_the_full_pool_does(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    moves = [("d7", "d6"), ("e7", "e6")]
+    knobs = SampleKnobs(attempts=2)
+    (tmp_path / "full").mkdir()
+    (tmp_path / "tail").mkdir()
+    seen_full = _record_funnel_calls(monkeypatch)
+    generate_dataset.generate_funnel(
+        moves, 3, knobs, tmp_path / "full", 7, 30.0, piece_jitter=0.008, neighbours=NeighbourKnobs()
+    )
+    seen_tail = _record_funnel_calls(monkeypatch)
+    manifest = generate_dataset.generate_funnel(
+        moves,
+        3,
+        knobs,
+        tmp_path / "tail",
+        7,
+        30.0,
+        piece_jitter=0.008,
+        neighbours=NeighbourKnobs(),
+        first_slot=1,
+    )
+    assert seen_tail == seen_full[2:]
+    assert manifest["slots"] == 4
+    assert manifest["first_slot"] == 1
+    assert sorted(manifest["layouts"]) == ["2", "3", "4", "5"]
+
+
+def test_a_first_slot_past_the_pool_is_rejected(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="first slot"):
+        generate_dataset.generate_funnel(
+            [("d7", "d6")], 2, SampleKnobs(attempts=1), tmp_path, 0, 30.0, first_slot=2
+        )
+
+
 def test_every_move_stands_alone_on_its_board_by_default(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
