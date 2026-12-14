@@ -111,6 +111,9 @@ test-dataset = "pytest tests/datagen"
 # `pixi run -e eval test-rl`. The steerable-policy tests also need VLA_CHESS_SMOLVLA_CHECKPOINT set
 # to a pretrained_model directory, and skip without it.
 test-rl = "pytest tests/rl"
+# The lerobot scheduler adapter imports torch and lerobot, so its tests run in the eval env:
+# `pixi run -e eval test-train`.
+test-train = "pytest tests/train"
 bench-render = "python -m vla_chess.cli.bench_render"
 reachability-probe = "python -m vla_chess.cli.reachability_probe"
 gripper-probe = "python -m vla_chess.cli.gripper_probe"
@@ -168,7 +171,7 @@ ignore_missing_imports = true
 # runs in default; treat them as untyped third-party modules there rather than failing on the
 # missing import (they are imported lazily inside the eval-only rollout CLI).
 [[tool.mypy.overrides]]
-module = ["lerobot.*", "torch", "huggingface_hub"]
+module = ["lerobot.*", "torch", "torch.*", "huggingface_hub"]
 ignore_missing_imports = true
 
 # mlflow is only installed in the track env. Without it, mypy resolves `mlflow` to the repo's local

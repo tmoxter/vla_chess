@@ -51,7 +51,10 @@ if [[ -n "${HF_TOKEN:-}" ]]; then
   "${VENV}/bin/hf" auth login --token "${HF_TOKEN}" --add-to-git-credential
 fi
 
-if [[ -n "${DATASET_ROOT:-}" && ! -f "${DATASET_ROOT}/meta/info.json" ]]; then
+# WAIT_FOR_DATASET=1 is for a dataset another pod is still writing to a shared volume: train.sh
+# then waits for it instead of this check failing.
+if [[ -n "${DATASET_ROOT:-}" && ! -f "${DATASET_ROOT}/meta/info.json" \
+      && "${WAIT_FOR_DATASET:-0}" != "1" ]]; then
   echo "FATAL: DATASET_ROOT=${DATASET_ROOT} holds no LeRobot dataset (meta/info.json missing)." >&2
   exit 1
 fi
@@ -114,7 +117,9 @@ DATASET_REPO_ID='${DATASET_REPO_ID:-}' POLICY_REPO_ID='${POLICY_REPO_ID:-}' \
 STEPS='${STEPS:-}' SAVE_FREQ='${SAVE_FREQ:-}' BATCH_SIZE='${BATCH_SIZE:-}' \
 JOB_NAME='${JOB_NAME:-}' OUTPUT_DIR='${OUTPUT_DIR:-}' METRICS_DIR='${METRICS_DIR:-}' \
 DATASET_ROOT='${DATASET_ROOT:-}' HUB_PUSH='${HUB_PUSH:-}' RESUME='${RESUME:-}' \
-POLICY_PATH='${POLICY_PATH:-}' \
+POLICY_PATH='${POLICY_PATH:-}' POD_REPO='${POD_REPO:-}' \
+LR_PEAK='${LR_PEAK:-}' LR_WARMUP_STEPS='${LR_WARMUP_STEPS:-}' LR_STABLE_STEPS='${LR_STABLE_STEPS:-}' \
+LR_DECAY_STEPS='${LR_DECAY_STEPS:-}' LR_FLOOR='${LR_FLOOR:-}' \
 bash '${HERE}/train.sh' 2>&1 | tee /root/train.log"
 
 echo ">> training started. Attach with:  tmux attach -t ${TMUX_SESSION}"

@@ -6,7 +6,7 @@ set -euo pipefail
 # Logs to /root/eval_setup.log and prints EXIT_<code> at the end for polling.
 
 VENV="${VENV:-/root/eval-venv}"
-CUDA_INDEX="${CUDA_INDEX:-https://download.pytorch.org/whl/cu124}"
+CUDA_INDEX="${CUDA_INDEX:-https://download.pytorch.org/whl/cu126}"
 REPO="${REPO:-/workspace/vla_chess}"
 LEROBOT_VERSION="${LEROBOT_VERSION:-0.6.1}"
 
@@ -23,12 +23,16 @@ echo ">> create py3.12 venv at ${VENV}"
 uv venv --python 3.12 "${VENV}"
 
 echo ">> CUDA torch stack from ${CUDA_INDEX}"
+# Pinned as in pod_setup.sh: torch 2.9 from the cu126 index runs on hosts with a 12.4 driver, and
+# torchcodec 0.8 is the release built against it.
 uv pip install --python "${VENV}/bin/python" \
-  --index-url "${CUDA_INDEX}" torch torchvision torchcodec
+  --index-url "${CUDA_INDEX}" "torch==2.9.1" "torchvision==0.24.1"
+uv pip install --python "${VENV}/bin/python" "torchcodec==0.8.1"
 
-echo ">> lerobot[smolvla,dataset]==${LEROBOT_VERSION} + scene stack (mujoco, mink), numpy<2.3"
+echo ">> lerobot[smolvla,dataset]==${LEROBOT_VERSION} + scene stack (mujoco, mink, numpy)"
 uv pip install --python "${VENV}/bin/python" "lerobot[smolvla,dataset]==${LEROBOT_VERSION}"
-uv pip install --python "${VENV}/bin/python" "mujoco>=3.2" "mink>=0.0.4" "numpy<2.3"
+# The simulator stack the local pixi envs are solved against, so physics on the pod matches the Mac.
+uv pip install --python "${VENV}/bin/python" "mujoco==3.16.0" "mink==1.3.0" "numpy==2.2.6"
 
 echo ">> editable install of vla_chess (waits for rsync to have landed pyproject+src)"
 until [[ -f "${REPO}/pyproject.toml" && -d "${REPO}/src/vla_chess" ]]; do

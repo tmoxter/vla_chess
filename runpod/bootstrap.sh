@@ -18,6 +18,8 @@ set -euo pipefail
 #                               harness (eval_env_setup.sh) can run on the pod afterwards.
 #   POLICY_LOCAL=<dir>          upload a pretrained_model directory from this machine to POLICY_IN
 #                               on the pod.
+#   WAIT_FOR_DATASET=1          start training once DATASET_ROOT appears, for a dataset another pod
+#                               is still writing to a shared network volume.
 #   LAUNCH=dagger               run runpod/dagger_round.sh from the synced repo in the tmux session
 #                               instead of train.sh; needs SYNC_REPO=1. The ENV_FILE is copied to
 #                               /root/run.env for it to read its knobs from.
@@ -82,6 +84,10 @@ if [[ -n "${POLICY_LOCAL:-}" ]]; then
     exit 1
   fi
 fi
+if [[ "${LAUNCH:-train}" == "train" && "${SYNC_REPO:-0}" != "1" && "${DATAGEN:-0}" != "1" ]]; then
+  echo "FATAL: training launches from the synced repo; set SYNC_REPO=1." >&2
+  exit 1
+fi
 if [[ "${LAUNCH:-train}" =~ ^(dagger|baseline|dsrl)$ && "${SYNC_REPO:-0}" != "1" ]]; then
   echo "FATAL: LAUNCH=${LAUNCH} runs from the synced repo; set SYNC_REPO=1." >&2
   exit 1
@@ -106,7 +112,7 @@ fi
 
 if [[ "${DATAGEN:-0}" == "1" || "${SYNC_REPO:-0}" == "1" ]]; then
   echo ">> rsyncing source tree to ${POD_REPO} on the pod"
-  rsync -az --delete \
+  rsync -az --no-owner --no-group --delete \
     --exclude '.git/' --exclude '.pixi/' --exclude '*-captures/' \
     --exclude 'data/' --exclude 'outputs/' --exclude 'mlflow/' --exclude 'media/' \
     --exclude '.env' --exclude '__pycache__/' --exclude '.*_cache/' --exclude 'runpod/artifacts/' \
@@ -117,13 +123,13 @@ fi
 if [[ -n "${DATASET_LOCAL:-}" ]]; then
   echo ">> uploading ${DATASET_LOCAL} to ${DATASET_ROOT} on the pod"
   ssh "${ssh_opts[@]}" "root@${SSH_HOST}" "mkdir -p '${DATASET_ROOT}'"
-  rsync -az --partial -e "ssh ${ssh_opts[*]}" "${DATASET_LOCAL%/}/" "root@${SSH_HOST}:${DATASET_ROOT}/"
+  rsync -az --no-owner --no-group --partial -e "ssh ${ssh_opts[*]}" "${DATASET_LOCAL%/}/" "root@${SSH_HOST}:${DATASET_ROOT}/"
 fi
 
 if [[ -n "${POLICY_LOCAL:-}" ]]; then
   echo ">> uploading ${POLICY_LOCAL} to ${POLICY_IN} on the pod"
   ssh "${ssh_opts[@]}" "root@${SSH_HOST}" "mkdir -p '${POLICY_IN}'"
-  rsync -az --partial -e "ssh ${ssh_opts[*]}" "${POLICY_LOCAL%/}/" "root@${SSH_HOST}:${POLICY_IN}/"
+  rsync -az --no-owner --no-group --partial -e "ssh ${ssh_opts[*]}" "${POLICY_LOCAL%/}/" "root@${SSH_HOST}:${POLICY_IN}/"
 fi
 
 if [[ "${DATAGEN:-0}" == "1" ]]; then
@@ -146,4 +152,6 @@ STEPS='${STEPS:-}' SAVE_FREQ='${SAVE_FREQ:-}' BATCH_SIZE='${BATCH_SIZE:-}' \
 JOB_NAME='${JOB_NAME:-}' OUTPUT_DIR='${OUTPUT_DIR:-}' METRICS_DIR='${METRICS_DIR:-}' \
 DATASET_ROOT='${DATASET_ROOT:-}' HUB_PUSH='${HUB_PUSH:-}' RESUME='${RESUME:-}' \
 POLICY_PATH='${POLICY_PATH:-}' LAUNCH='${LAUNCH:-train}' POD_REPO='${POD_REPO}' \
-bash /root/pod_setup.sh"
+LR_PEAK='${LR_PEAK:-}' LR_WARMUP_STEPS='${LR_WARMUP_STEPS:-}' LR_STABLE_STEPS='${LR_STABLE_STEPS:-}' \
+LR_DECAY_STEPS='${LR_DECAY_STEPS:-}' LR_FLOOR='${LR_FLOOR:-}' \
+WAIT_FOR_DATASET='${WAIT_FOR_DATASET:-0}' bash /root/pod_setup.sh"

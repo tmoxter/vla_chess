@@ -18,6 +18,21 @@ SAVE_FREQ="${SAVE_FREQ:-2000}"
 OUTPUT_DIR="${OUTPUT_DIR:-/root/outputs/smolvla_chess_overfit}"
 JOB_NAME="${JOB_NAME:-smolvla_chess_overfit}"
 RESUME="${RESUME:-false}"
+# The learning-rate schedule is required and used as given: warmup, then the peak held for
+# LR_STABLE_STEPS, then a half-cosine decay over LR_DECAY_STEPS to LR_FLOOR, held from then on.
+# Phases are never rescaled to STEPS. The optimizer settings match SmolVLA's own preset, which
+# lerobot would otherwise apply together with its run-length-scaled cosine.
+LR_PEAK="${LR_PEAK:?set LR_PEAK, the learning rate held through the stable phase}"
+LR_WARMUP_STEPS="${LR_WARMUP_STEPS:?set LR_WARMUP_STEPS}"
+LR_STABLE_STEPS="${LR_STABLE_STEPS:?set LR_STABLE_STEPS}"
+LR_DECAY_STEPS="${LR_DECAY_STEPS:?set LR_DECAY_STEPS (0 holds the peak)}"
+LR_FLOOR="${LR_FLOOR:?set LR_FLOOR, the learning rate after the decay}"
+# The launcher that registers the schedule with lerobot runs from this repo checkout on the pod.
+POD_REPO="${POD_REPO:?set POD_REPO to the repo checkout holding src/vla_chess}"
+[[ -f "${POD_REPO}/src/vla_chess/cli/train_policy.py" ]] || {
+  echo "FATAL: no vla_chess checkout at POD_REPO=${POD_REPO}" >&2
+  exit 1
+}
 # Train from a dataset already on this pod's disk instead of pulling it from the Hub (the DART
 # dataset is generated and trained on the same pod and never pushed). Empty = pull by repo id.
 DATASET_ROOT="${DATASET_ROOT:-}"
@@ -47,6 +62,12 @@ fi
 
 dataset_args=(--dataset.repo_id="${DATASET_REPO_ID}")
 if [[ -n "${DATASET_ROOT}" ]]; then
+  # A dataset written to a shared volume by another pod appears only once complete, because the
+  # writer swaps it into place after finalizing; wait for it rather than fail.
+  until [[ -f "${DATASET_ROOT}/meta/info.json" ]]; do
+    echo "waiting for ${DATASET_ROOT} to be written..."
+    sleep 30
+  done
   dataset_args+=(--dataset.root="${DATASET_ROOT}")
 fi
 
@@ -63,8 +84,15 @@ fi
 # console line abbreviates step counts), so this log is the durable record; a structured
 # metrics.jsonl for MLflow is a separate shim, not pretended here.
 set -o pipefail
-"${VENV}/bin/lerobot-train" \
+PYTHONPATH="${POD_REPO}/src${PYTHONPATH:+:${PYTHONPATH}}" \
+"${VENV}/bin/python" -m vla_chess.cli.train_policy \
   "${resume_args[@]}" \
+  --use_policy_training_preset=false \
+  --optimizer.type=adamw --optimizer.lr="${LR_PEAK}" --optimizer.betas="[0.9,0.95]" \
+  --optimizer.eps=1e-8 --optimizer.weight_decay=1e-10 --optimizer.grad_clip_norm=10 \
+  --scheduler.type=warmup_stable_decay --scheduler.peak_lr="${LR_PEAK}" \
+  --scheduler.num_warmup_steps="${LR_WARMUP_STEPS}" --scheduler.num_stable_steps="${LR_STABLE_STEPS}" \
+  --scheduler.num_decay_steps="${LR_DECAY_STEPS}" --scheduler.decay_lr="${LR_FLOOR}" \
   --policy.repo_id="${POLICY_REPO_ID}" --policy.private=true --policy.push_to_hub="${HUB_PUSH}" \
   "${dataset_args[@]}" \
   --rename_map="${RENAME_MAP}" \
