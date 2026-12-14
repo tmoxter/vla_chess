@@ -1,6 +1,6 @@
-# Experiment history: from closed-loop failure to pawn moves on cluttered boards
+# Experiment history: from closed-loop failure to ten pawn moves on cluttered boards
 
-**Period:** 2026-10-20 to 2026-12-12.
+**Period:** 2026-10-20 to 2026-12-14.
 **Task throughout:** SmolVLA (lerobot 0.6.1, fine-tuned from `lerobot/smolvla_base`, frozen vision
 encoder, wrist camera only) drives the SO-101 arm in MuJoCo to push a black pawn one square.
 
@@ -24,6 +24,7 @@ Datasets, checkpoints and evaluation reports live under `~/data/vla_chess/`.
 | 4. Two moves on one board, selected by the task text | `de7-shared` | 91% (d7 50/50, e7 41/50) |
 | 5. Pawn jittered inside its square | `d7d6-jitter` | 94% clean, grasp follows the pawn |
 | 6. Random neighbouring pieces | `d7d6-nb`, `d7d6-nb400`, `d7d6-nb400-warm` | 72% from scratch, **84%** warm-started |
+| 7. Ten moves on random boards | `m10-*` | 14/20 on d7→d6; **38.5%** clean over all ten moves |
 
 The main lesson: phases 1–2 spent about six weeks on training-side fixes for what turned out to
 be a data problem, and inspecting the demonstrations themselves is what unblocked the project.
@@ -197,6 +198,121 @@ mix.
 Data: `~/data/vla_chess/d7d6_nb`, `d7d6_nb400`, `d7d6_nb400_warm` (evaluation on neighbour boards
 in `eval/`, on jitter-only boards in `eval-jitter/`), and `chess_pawns_d7d6_nb400`.
 
+## 7. Ten moves on random boards (2026-12-13 to 2026-12-14)
+
+**Moves:** d7→d6, c7→c6, e7→e6, b7→b6, g7→g6 (rank 7) and d6→d5, e6→e5, a6→a5, c5→c4, f5→f4
+(ranks 6 and 5).
+- One canonical plan seed per move, chosen by `cli/scan_plan_seeds.py` over the whole
+  trajectory: 86, 73, 86, 108, 131, 57, 57, 39, 133, 91 in the order above.
+- Square-named task text, 8 mm jitter, random neighbours (here drawn around each move's own
+  squares) and the 2 s rest hold, as in section 6.
+
+Every evaluation below uses the same 200 unseen neighbour boards: 20 per move, 10 action steps per
+chunk. "Clean" means placed at done with no other piece displaced.
+
+### 7.1 First runs: 150 demos per move
+
+Both runs: 1,494 demos (`chess_pawns_m10_nb`), 20k steps.
+
+| Run | Init | Clean | Rank 7 /100 | Ranks 6/5 /100 |
+|---|---|---|---|---|
+| `m10-nb-scratch` [cebb6d5a] | base | 15% | 20 | 10 |
+| `m10-nb-warm` [d5e5979a] | `d7d6-nb400-warm` | 31.5% | 43 | 20 |
+
+- **The warm start doubled the success rate.** The trained move gained most: d7→d6 went from 6/20
+  to 14/20. As a single-move model it had scored 84%.
+- **Three failure types:**
+  - Freezing at rest: 27 rollouts from scratch and 35 warm-started, mostly f5, e7 and c5. It is
+    not explained by pieces in front of the pawn. The likely cause is the rest hold that ends every
+    demo, so "at rest" also reads as "done".
+  - Reaching the pawn but missing by 5–10 mm.
+  - Grasping but not placing.
+- **Tracking did not transfer:** on the new squares the grasp no longer followed the pawn's offset
+  (slope about 0).
+
+### 7.2 Staged: lone pawns first, then 400 demos per move
+
+- **Stage 1, `m10-jit-warm` [f719beb1]:**
+  - 150 demos per move with a lone jittered pawn (`chess_pawns_m10_jit`).
+  - 10k steps, starting from `d7d6-nb400-warm`.
+  - On lone-pawn boards (100 rollouts): 54% placed at done, no rollout froze, and slopes of
+    0.2–0.8 on the new squares.
+  - Rank 7 scored 6–10 of 10 per move, ranks 6/5 only 1–4 of 10: the weakness exists without
+    clutter.
+- **Stage 2, `m10-nb400-staged` [a5d1fcca]:**
+  - 3,991 neighbour demos (`chess_pawns_m10_nb400`: the 1,494 above plus slots 150–399, generated
+    with `--first-slot`).
+  - 20k steps from stage 1, about 0.3 epoch.
+  - 33% clean, so no clear gain over `m10-nb-warm`. On the same boards, 28 rollouts succeed only
+    with the staged model and 25 only with the warm one.
+  - Rank 7 rose to 50/100, ranks 6/5 fell to 16/100, and 34 rollouts froze.
+
+### 7.3 Offline fit to the demos
+
+The staged model predicted action chunks on 30 training episodes (slots 0–2, rebuilt locally, with
+board layouts matching the training manifests) and on 30 unseen ones (slots 400–402). Its
+predictions were compared with the demo actions as a gripper-tip distance.
+
+- **No rank gap offline.** At chunk step 10 during the approach, the tip error was 3.8 mm for
+  rank 7 and 4.0 mm for ranks 6/5 on trained boards, and 4.3 and 3.7 mm on unseen boards. The
+  flow-matching loss was about 0.018–0.019 everywhere except crowded e7 and b7 on unseen boards.
+- **It does not separate good from weak models either.** On the same d7 episodes, the 84%
+  single-move model was within 0.5 mm of the 10-move model, which scores 70% on d7.
+- **Conclusion:** the rank-6/5 weakness and the success gaps are closed-loop effects (errors
+  compounding from chunk to chunk), not poor fit. Open-loop fit cannot be used to judge
+  convergence.
+
+### 7.4 The learning-rate schedule hid convergence
+
+- **lerobot's default schedule rescales to the run.** SmolVLA's cosine has a 30k-step decay that
+  lerobot rescales to the run length whenever the run is shorter. Every run above therefore ended
+  at 2.5e-6, 1/40 of the peak, and the flattening loss curves (about 0.018 at the end) showed
+  annealing, not convergence.
+- **Our own schedule.** Training now uses a fixed warmup-stable-decay schedule from
+  `vla_chess.train`, launched through `cli/train_policy.py`. `runpod/train.sh` requires the phases
+  explicitly (`LR_PEAK`, `LR_WARMUP_STEPS`, `LR_STABLE_STEPS`, `LR_DECAY_STEPS`, `LR_FLOOR`) and
+  turns off lerobot's policy presets, which would otherwise override any scheduler passed in.
+
+`m10-nb400-const` [a752f5b1] continued the staged model for 10k steps at a constant 1e-4 after a
+500-step warmup:
+
+| Steps | 1–2k | 3–4k | 5–6k | 7–8k | 9–10k |
+|---|---|---|---|---|---|
+| Loss at 1e-4 | 0.035 | 0.033 | 0.031–0.032 | 0.031 | 0.030 |
+
+- **The staged run had learned a lot.** At the same learning rate early in the staged run, the
+  loss was 0.042–0.049.
+- **But it had not converged.** The loss was still falling, with diminishing returns, by 10k
+  steps.
+
+`m10-nb400-cool` [ae6f787d] then annealed it: 200 warmup steps and a half-cosine from 1e-4 to
+2.5e-6 over 2,300 steps. The final loss was 0.019, the same as the staged run's annealed end.
+
+### 7.5 Results
+
+| Clean per move /20 | d7 | c7 | e7 | b7 | g7 | d6 | e6 | a6 | c5 | f5 | Total |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `m10-nb-scratch` | 6 | 3 | 6 | 3 | 2 | 7 | 2 | 0 | 1 | 0 | 30 |
+| `m10-nb-warm` | 14 | 8 | 6 | 7 | 8 | 11 | 8 | 0 | 0 | 1 | 63 |
+| `m10-nb400-staged` | 14 | 12 | 4 | 8 | 12 | 6 | 3 | 4 | 1 | 2 | 66 |
+| `m10-nb400-cool` | 14 | 10 | 7 | 7 | 13 | 5 | 1 | 9 | 2 | 9 | **77** |
+
+- **The cooled model is the best so far.** It reached 38.5% clean (77/200), with placed at done up
+  from 72 to 86 and ranks 6/5 up from 16 to 26 out of 100.
+- **The gain over the staged model is not yet solid.** Paired on the same boards it is 33 against
+  22 rollouts (sign test p = 0.18). Per-move counts swing by ±3–4 at 20 rollouts, but d6 and e6
+  dropping to 5 and 1 is worth watching.
+- **Displacements rose to 21** (staged: 16).
+- **The staged model was undertrained.** Its final training loss looked converged, yet more steps
+  added successes. Only closed-loop evaluation measures progress here.
+
+Data:
+- `~/data/vla_chess/m10_nb_scratch`, `m10_nb_warm`, `m10_jit_warm`, `m10_nb400_staged`,
+  `m10_nb400_const` and `m10_nb400_cool`, each with `train/` and evaluations under `eval/`.
+- Generation logs in `m10_staged/`.
+- Datasets `chess_pawns_m10_nb`, `chess_pawns_m10_jit` and `chess_pawns_m10_nb400` on the
+  network volume only.
+
 ## Where this leaves us
 
 The working recipe so far:
@@ -205,12 +321,20 @@ The working recipe so far:
 - Square-named task text.
 - 8 mm jitter on every piece.
 - Random neighbours.
-- Warm-starting from a policy trained on the uncluttered version of the task.
+- Warm-starting from a policy trained on a simpler version of the task.
+- An explicit learning-rate schedule, with convergence judged by closed-loop evaluation of annealed
+  checkpoints rather than by the end-of-run loss.
 
-**Next on the ladder:** several pawn moves on filled boards. Under the same agreed ladder, 10
-squares come before all moves.
+**Next on the ladder:** 10 moves reach 38.5%, against 84% for one move. Closing that gap comes
+before all moves.
 
 **Open questions:**
 - The ablation in section 3: instruction ambiguity or grasp inconsistency.
 - The 20k-step control and the mixed-data run from section 6.
-- Neighbour collisions as the remaining failure mode.
+- Neighbour collisions as a failure mode: 21 of 200 rollouts on 10 moves.
+- Freezing at rest on cluttered boards (f5, e7), probably taught by the rest hold.
+- Why ranks 6/5 fail in closed loop despite an equal offline fit. Candidates: a smaller grasp
+  tolerance at the farther squares, or drift into states the demos do not cover. A sweep of
+  scripted grasp offsets on d7, d6 and f5 would separate the two.
+- How far longer training at a constant rate still helps; the loss was flattening at 10k extra
+  steps.
