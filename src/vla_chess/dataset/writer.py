@@ -12,7 +12,7 @@ import numpy as np
 from lerobot.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata
 
 from vla_chess.dataset.episode import Episode
-from vla_chess.sim.scene import ARM_JOINT_NAMES
+from vla_chess.dataset.observe import FLAGGED_STATE_FEATURE_NAMES, STATE_FEATURE_NAMES
 
 DEFAULT_REPO_ID: Final = "vla_chess/chess_pick_place"
 DEFAULT_ROBOT_TYPE: Final = "so101"
@@ -21,10 +21,6 @@ DEFAULT_ROBOT_TYPE: Final = "so101"
 # `--dataset.repo_id` to the tag matching the dataset's `codebase_version`; a push that leaves it
 # off trains against nothing. `LeRobotDataset.push_to_hub(tag_version=True)` creates it for us.
 CODEBASE_VERSION_TAG: Final = "v3.0"
-
-# The six numbers a state and an action carry, in the order the executor writes them: the five
-# arm joints, then the jaw. These name the state/action feature columns in the dataset.
-STATE_FEATURE_NAMES: Final = (*ARM_JOINT_NAMES, "gripper")
 
 
 @dataclass(frozen=True)
@@ -40,7 +36,7 @@ def episode_features(ep: Episode) -> dict[str, dict[str, Any]]:
 
     Every camera the frames carry becomes a video feature under `observation.images.<name>`,
     sized to the images actually captured; the proprioceptive state and the action become
-    float32 vectors named by their joints.
+    float32 vectors named by their joints, the state's move-start flag last when it carries one.
 
     Args:
         ep: The episode to read the schema off; its frames set the image resolution and the
@@ -50,8 +46,8 @@ def episode_features(ep: Episode) -> dict[str, dict[str, Any]]:
         A features mapping in the shape `LeRobotDataset.create` expects.
 
     Raises:
-        ValueError: If the episode has no frames, or its state and action width does not match
-            the joint names.
+        ValueError: If the episode has no frames, or its state or action width matches none of
+            the name sets defined for it.
     """
     if not ep.frames:
         raise ValueError("cannot derive a schema from an episode with no frames")
@@ -64,17 +60,20 @@ def episode_features(ep: Episode) -> dict[str, dict[str, Any]]:
             "shape": (int(height), int(width), int(channels)),
             "names": ["height", "width", "channels"],
         }
-    for key, vector in (("observation.state", frame.state), ("action", frame.action)):
+    for key, vector, allowed in (
+        ("observation.state", frame.state, (STATE_FEATURE_NAMES, FLAGGED_STATE_FEATURE_NAMES)),
+        ("action", frame.action, (STATE_FEATURE_NAMES,)),
+    ):
         width = int(vector.shape[0])
-        if width != len(STATE_FEATURE_NAMES):
+        names = next((n for n in allowed if len(n) == width), None)
+        if names is None:
             raise ValueError(
-                f"{key} has width {width}, but {len(STATE_FEATURE_NAMES)} joint names are "
-                f"defined: {STATE_FEATURE_NAMES}"
+                f"{key} has width {width}, but only these entries are defined for it: {allowed}"
             )
         features[key] = {
             "dtype": "float32",
             "shape": (width,),
-            "names": list(STATE_FEATURE_NAMES),
+            "names": list(names),
         }
     return features
 

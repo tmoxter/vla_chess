@@ -6,7 +6,7 @@ import pytest
 
 from vla_chess.cli import generate_dataset
 from vla_chess.control.planner import MoveSpec
-from vla_chess.control.sampling import SampleKnobs
+from vla_chess.control.sampling import SampleKnobs, StartKnobs
 from vla_chess.dataset.episode import EpisodeRunner, FunnelOutcome
 from vla_chess.sim.positions import NeighbourKnobs, pawns_position, random_board
 
@@ -21,6 +21,7 @@ class _FunnelCall:
     instruction: str
     offsets: tuple[tuple[float, float], ...]
     pieces: tuple[tuple[str, str, str], ...]
+    start_qpos: tuple[float, ...] | None
 
 
 def _record_funnel_calls(monkeypatch: pytest.MonkeyPatch) -> list[_FunnelCall]:
@@ -46,6 +47,7 @@ def _record_funnel_calls(monkeypatch: pytest.MonkeyPatch) -> list[_FunnelCall]:
                 instruction=move.instruction(),
                 offsets=tuple(p.offset for p in self._pieces),
                 pieces=tuple((p.square, p.piece_type.value, p.color.value) for p in self._pieces),
+                start_qpos=move.start_qpos,
             )
         )
         return FunnelOutcome(episode=None, attempts=())
@@ -259,6 +261,10 @@ def test_every_slot_holds_at_rest_for_the_hold_given(
         ["--funnel", "--single-task", "--square-task"],
         ["--funnel", "--moves", "d7:d6,e7:e6", "--plan-seed", "1,2,3"],
         ["--funnel", "--plan-seed", "1,2"],
+        ["--start-spread", "0.2"],
+        ["--funnel", "--start-rest-fraction", "0.3"],
+        ["--funnel", "--start-spread", "-0.1"],
+        ["--funnel", "--start-spread", "0.2", "--start-rest-fraction", "1.5"],
     ],
 )
 def test_the_cli_refuses_options_it_would_otherwise_ignore(
@@ -400,3 +406,54 @@ def test_the_cli_reads_the_neighbour_knobs() -> None:
         ["--funnel", "--neighbours", "--near-probability", "0.3", "--far-max", "5"]
     )
     assert (args.neighbours, args.near_probability, args.far_max) == (True, 0.3, 5)
+
+
+def test_every_move_starts_at_rest_by_default(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen = _record_funnel_calls(monkeypatch)
+    manifest = generate_dataset.generate_funnel(
+        [("d7", "d6"), ("e7", "e6")], 2, SampleKnobs(attempts=1), tmp_path, 0, 30.0
+    )
+    assert [c.start_qpos for c in seen] == [None] * 4
+    assert manifest["start"] is None
+    assert manifest["start_poses"] == {}
+
+
+def test_each_slot_starts_from_its_own_drawn_pose(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen = _record_funnel_calls(monkeypatch)
+    knobs = StartKnobs(spread=0.2)
+    manifest = generate_dataset.generate_funnel(
+        [("d7", "d6"), ("e7", "e6")], 2, SampleKnobs(attempts=1), tmp_path, 0, 30.0, start=knobs
+    )
+    starts = [c.start_qpos for c in seen]
+    assert all(start is not None for start in starts)
+    assert len(set(starts)) == 4
+    assert manifest["start"] == {"spread": 0.2, "rest_fraction": 0.0, "limit_margin": 0.05}
+    assert manifest["start_poses"] == {str(i): list(s) for i, s in enumerate(starts) if s}
+
+
+def test_start_poses_are_reproducible_from_the_master_seed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen = _record_funnel_calls(monkeypatch)
+    knobs = StartKnobs(spread=0.2)
+    for name, master_seed in (("a", 0), ("b", 0), ("c", 3)):
+        root = tmp_path / name
+        root.mkdir()
+        generate_dataset.generate_funnel(
+            [("d7", "d6")], 2, SampleKnobs(attempts=1), root, master_seed, 30.0, start=knobs
+        )
+    a, b, c = (tuple(x.start_qpos for x in seen[i : i + 2]) for i in (0, 2, 4))
+    assert a == b
+    assert a != c
+
+
+def test_the_cli_reads_the_start_knobs() -> None:
+    args = generate_dataset.parse_args(
+        ["--funnel", "--start-spread", "0.2", "--start-rest-fraction", "0.3"]
+    )
+    assert args.start_spread == 0.2
+    assert args.start_rest_fraction == 0.3

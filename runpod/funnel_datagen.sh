@@ -7,7 +7,7 @@ set -euo pipefail
 # chunks without re-encoding. Every step skips what is already done, so a rerun resumes. Prints
 # EXIT_<code> at the end for polling.
 #
-#   FUNNEL_ARGS="--moves d7:d6,e7:e6 --plan-seed 86,5 --seeds 150 ..." \
+#   FUNNEL_ARGS="--moves d7:d6,e7:e6 --plan-seed 86,5 --seeds 150 ..." START_FLAG=False \
 #   OUT=/workspace/data/chess_pawns_x REPO_ID=vla_chess/x bash runpod/funnel_datagen.sh
 #
 # MERGE_FIRST lists datasets, space-separated, that the merge puts ahead of the new chunks, so a run
@@ -18,6 +18,12 @@ PYTHON="${PYTHON:-/root/eval-venv/bin/python}"
 FUNNEL_ARGS="${FUNNEL_ARGS:?set FUNNEL_ARGS to the generate_dataset arguments after --funnel}"
 OUT="${OUT:?set OUT to the dataset directory}"
 REPO_ID="${REPO_ID:?set REPO_ID to the dataset repo id}"
+# Whether the serialized state carries the move-start flag: True or False, matching --start-flag.
+START_FLAG="${START_FLAG:?set START_FLAG to True or False}"
+[[ "${START_FLAG}" == "True" || "${START_FLAG}" == "False" ]] || {
+  echo "FATAL: START_FLAG must be True or False, got ${START_FLAG}" >&2
+  exit 1
+}
 SHARDS="${SHARDS:-$(nproc)}"
 SERIALIZE_SHARDS="${SERIALIZE_SHARDS:-6}"
 # Raw captures and the serialized chunks are only needed until the merge, so they default to the
@@ -65,7 +71,7 @@ for ((i = 0; i < SERIALIZE_SHARDS; i++)); do
   rm -rf "${links}" && mkdir -p "${links}"
   for ep in "${slice[@]}"; do ln -s "${ep}" "${links}/$(basename "${ep}")"; done
   "${PYTHON}" -c "from pathlib import Path; from vla_chess.cli.generate_dataset import serialize; \
-print(serialize(Path('${links}'), Path('${part}'), '${REPO_ID}'))" \
+print(serialize(Path('${links}'), Path('${part}'), '${REPO_ID}', start_flag=${START_FLAG}))" \
     >"${LOGDIR}/serialize-part${i}.log" 2>&1 &
   pids+=($!)
 done

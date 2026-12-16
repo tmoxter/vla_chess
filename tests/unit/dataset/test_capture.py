@@ -1,3 +1,5 @@
+import json
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -124,3 +126,22 @@ def test_pending_indices_skips_existing_captures(tmp_path: Path) -> None:
     capture_dir(tmp_path, 0).mkdir()
     capture_dir(tmp_path, 2).mkdir()
     assert pending_indices(tmp_path, 4) == [1, 3]
+
+
+def test_capture_round_trips_the_start_pose(tmp_path: Path) -> None:
+    ep = make_episode()
+    start = (0.2, -1.1, 0.4, 1.4, -1.5)
+    started = Episode(
+        replace(ep.spec, start_qpos=start), ep.instruction, ep.frames, ep.execution, "sha123"
+    )
+    save_capture(tmp_path / "ep-0000", started)
+    assert load_capture(tmp_path / "ep-0000").spec.start_qpos == start
+
+
+def test_a_capture_without_a_start_pose_begins_at_rest(tmp_path: Path) -> None:
+    save_capture(tmp_path / "ep-0000", make_episode())
+    meta_path = tmp_path / "ep-0000" / "episode.json"
+    meta = json.loads(meta_path.read_text())
+    del meta["start_qpos"]
+    meta_path.write_text(json.dumps(meta))
+    assert load_capture(tmp_path / "ep-0000").spec.start_qpos is None

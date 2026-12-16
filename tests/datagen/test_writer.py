@@ -1,3 +1,4 @@
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -9,6 +10,7 @@ from vla_chess.control.planner import MoveSpec, Phase
 from vla_chess.dataset.episode import Episode
 from vla_chess.dataset.observe import Frame
 from vla_chess.dataset.writer import (
+    FLAGGED_STATE_FEATURE_NAMES,
     STATE_FEATURE_NAMES,
     DatasetStats,
     LeRobotWriter,
@@ -68,6 +70,37 @@ def test_features_are_derived_from_the_first_frame() -> None:
     assert features["observation.images.wrist"]["dtype"] == "video"
     assert features["observation.state"]["shape"] == (6,)
     assert features["action"]["names"] == list(STATE_FEATURE_NAMES)
+
+
+def test_a_flagged_state_is_named_with_its_flag() -> None:
+    episode, _, _ = make_episode("move the pawn from d7 to d6", n_frames=3, seed=0)
+    flagged = Episode(
+        episode.spec,
+        episode.instruction,
+        [replace(frame, state=np.append(frame.state, 1.0)) for frame in episode.frames],
+        episode.execution,
+        episode.engine_version,
+        fps=episode.fps,
+    )
+    features = episode_features(flagged)
+    assert features["observation.state"]["shape"] == (7,)
+    assert features["observation.state"]["names"] == list(FLAGGED_STATE_FEATURE_NAMES)
+    assert FLAGGED_STATE_FEATURE_NAMES[-1] == "move_start"
+    assert features["action"]["shape"] == (6,)
+
+
+def test_a_state_of_any_other_width_is_rejected() -> None:
+    episode, _, _ = make_episode("move the pawn from d7 to d6", n_frames=3, seed=0)
+    wide = Episode(
+        episode.spec,
+        episode.instruction,
+        [replace(frame, state=np.append(frame.state, [1.0, 2.0])) for frame in episode.frames],
+        episode.execution,
+        episode.engine_version,
+        fps=episode.fps,
+    )
+    with pytest.raises(ValueError, match=r"observation\.state"):
+        episode_features(wide)
 
 
 def test_empty_episode_is_rejected(tmp_path: Path) -> None:

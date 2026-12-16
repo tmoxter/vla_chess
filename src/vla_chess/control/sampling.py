@@ -9,6 +9,7 @@ some poses still yields keepers.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final
 
@@ -16,6 +17,7 @@ import mujoco
 import numpy as np
 
 from vla_chess.control.planner import (
+    ArmQpos,
     MoveSpec,
     Plan,
     PlanQuality,
@@ -25,6 +27,14 @@ from vla_chess.grasp.solver import MAX_TILT_DEG, VerticalGraspSolver
 from vla_chess.sim.scene import SceneIndex
 
 DEFAULT_ATTEMPTS: Final = 8
+
+# The joints a start pose is drawn over: the four that carry the hand through space. wrist_roll
+# only turns the hand about its own axis, so it stays at its resting angle.
+START_JOINTS: Final = 4
+
+# Draws a start pose is given to land inside the joint limits before the distribution is
+# declared unusable rather than retried forever.
+MAX_START_DRAWS: Final = 1000
 
 
 @dataclass(frozen=True)
@@ -153,4 +163,78 @@ def plan_candidate(
         place_offset_xy=candidate.place_offset_xy,
         max_tilt_deg=max_tilt_deg,
         grasp_xy=grasp_xy,
+    )
+
+
+@dataclass(frozen=True)
+class StartKnobs:
+    """The distribution of configurations a move begins from, around the resting pose."""
+
+    # Half-width of the uniform offset drawn on each positioning joint, radians.
+    spread: float
+    # Share of moves that begin exactly at rest.
+    rest_fraction: float = 0.0
+    # Closest a start pose may come to a joint limit, radians.
+    limit_margin: float = 0.05
+
+    def __post_init__(self) -> None:
+        """Reject a distribution that is not one.
+
+        Raises:
+            ValueError: If the spread or margin is negative, or the rest fraction lies outside
+                [0, 1].
+        """
+        if self.spread < 0.0:
+            raise ValueError(f"spread must be non-negative, got {self.spread}")
+        if not 0.0 <= self.rest_fraction <= 1.0:
+            raise ValueError(f"rest_fraction must lie in [0, 1], got {self.rest_fraction}")
+        if self.limit_margin < 0.0:
+            raise ValueError(f"limit_margin must be non-negative, got {self.limit_margin}")
+
+
+def sample_start_qpos(
+    knobs: StartKnobs,
+    rest: ArmQpos,
+    limits: Sequence[tuple[float, float]],
+    rng: np.random.Generator,
+) -> ArmQpos:
+    """Draw the configuration one move begins from.
+
+    With probability `rest_fraction` the move begins exactly at rest. Otherwise each of the
+    `START_JOINTS` positioning joints is offset uniformly within `spread` of its resting angle,
+    redrawn as a whole until every joint keeps `limit_margin` clear of its limits; wrist_roll
+    keeps its resting angle.
+
+    Args:
+        knobs: The distribution to draw from.
+        rest: The resting configuration, radians, in `ARM_JOINT_NAMES` order.
+        limits: One (lower, upper) range per arm joint, radians, in the same order.
+        rng: Source of the draw.
+
+    Returns:
+        The start configuration.
+
+    Raises:
+        ValueError: If `rest` itself sits inside the margin of a limit, so no draw around it
+            can be trusted to land clear.
+        RuntimeError: If no draw lands clear of the limits within `MAX_START_DRAWS` tries.
+    """
+    centre = np.asarray(rest, dtype=np.float64)
+    lo = np.array([low for low, _ in limits]) + knobs.limit_margin
+    hi = np.array([high for _, high in limits]) - knobs.limit_margin
+    if np.any(centre < lo) or np.any(centre > hi):
+        raise ValueError(
+            f"rest pose {rest} lies within {knobs.limit_margin} rad of a joint limit {limits}"
+        )
+    if rng.uniform() < knobs.rest_fraction:
+        return rest
+    for _ in range(MAX_START_DRAWS):
+        offset = np.zeros_like(centre)
+        offset[:START_JOINTS] = rng.uniform(-knobs.spread, knobs.spread, START_JOINTS)
+        pose = centre + offset
+        if np.all(pose >= lo) and np.all(pose <= hi):
+            return tuple(float(v) for v in pose)  # type: ignore[return-value]
+    raise RuntimeError(
+        f"no start pose within {knobs.spread} rad of rest landed clear of the joint limits "
+        f"in {MAX_START_DRAWS} draws"
     )

@@ -13,8 +13,16 @@ import numpy.typing as npt
 from vla_chess.control.executor import ExecutionResult
 from vla_chess.control.planner import Phase
 from vla_chess.sensor.render import RgbFrame
+from vla_chess.sim.scene import ARM_JOINT_NAMES
 
 DEFAULT_FPS: Final = 10.0
+
+# The six numbers a state and an action carry, in the order the executor writes them: the five
+# arm joints, then the jaw. These name the state/action feature columns in the dataset.
+STATE_FEATURE_NAMES: Final = (*ARM_JOINT_NAMES, "gripper")
+
+# A state that also carries the move-start flag (`dataset.start_flag`), appended last.
+FLAGGED_STATE_FEATURE_NAMES: Final = (*STATE_FEATURE_NAMES, "move_start")
 
 # The buffer is capped so a runaway episode raises rather than growing until the process dies. The
 # ceiling is a *duration*, not a frame count: the historical 400-frame cap was 40 s at the 10 fps

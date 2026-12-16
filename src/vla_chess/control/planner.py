@@ -157,6 +157,9 @@ class MoveSpec:
     standoff: float = GRASP_STANDOFF
     survey_qpos: ArmQpos = BIRDS_EYE_ARM_QPOS
     survey_dwell: float = 1.0
+    # The configuration the move begins from, held for `survey_dwell` before the approach; the
+    # move still ends at `survey_qpos`. None begins at `survey_qpos`.
+    start_qpos: ArmQpos | None = None
     approach_duration: float = 2.5
     descend_duration: float = 1.5
     grasp_duration: float = 1.2
@@ -184,6 +187,11 @@ class MoveSpec:
             raise ValueError(
                 f"hover height {self.hover_height} must sit above grasp height {self.grasp_height}"
             )
+
+    @property
+    def begin_qpos(self) -> ArmQpos:
+        """The configuration the move begins from: `start_qpos` when set, else `survey_qpos`."""
+        return self.survey_qpos if self.start_qpos is None else self.start_qpos
 
     def instruction(self) -> str:
         """Phrase this move as the episode's task string.
@@ -427,7 +435,7 @@ def plan_move(
     )
 
     waypoints = (
-        Waypoint(Phase.SURVEY_START, spec.survey_dwell, ready, qpos=spec.survey_qpos),
+        Waypoint(Phase.SURVEY_START, spec.survey_dwell, ready, qpos=spec.begin_qpos),
         Waypoint(Phase.APPROACH, spec.approach_duration, ready, qpos=hover_source),
         Waypoint(Phase.DESCEND, spec.descend_duration, ready, position=source_stand_xyz),
         Waypoint(Phase.GRASP, spec.grasp_duration, grip, position=source_grasp_xyz),
@@ -685,7 +693,7 @@ def plan_tilted_move(
     src = (float(src_axis[0]), float(src_axis[1]), float(src_axis[2]))
     tgt = (float(tgt_axis[0]), float(tgt_axis[1]), float(tgt_axis[2]))
     waypoints = (
-        Waypoint(Phase.SURVEY_START, spec.survey_dwell, ready, qpos=spec.survey_qpos),
+        Waypoint(Phase.SURVEY_START, spec.survey_dwell, ready, qpos=spec.begin_qpos),
         Waypoint(Phase.APPROACH, spec.approach_duration, ready, qpos=hover_src_tuple),
         Waypoint(
             Phase.DESCEND, spec.descend_duration, ready, position=src_stand, approach_axis=src

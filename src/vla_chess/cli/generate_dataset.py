@@ -29,7 +29,12 @@ from vla_chess.analysis.reachability import (
 )
 from vla_chess.control.executor import DART_PHASE_GAINS, PROGRESS_GATES, ROLL_HOLD
 from vla_chess.control.planner import MoveSpec, PlanInfeasible
-from vla_chess.control.sampling import DEFAULT_ATTEMPTS, SampleKnobs
+from vla_chess.control.sampling import (
+    DEFAULT_ATTEMPTS,
+    SampleKnobs,
+    StartKnobs,
+    sample_start_qpos,
+)
 from vla_chess.dataset.capture import load_capture, save_capture
 from vla_chess.dataset.episode import (
     CandidateSelection,
@@ -38,6 +43,7 @@ from vla_chess.dataset.episode import (
     git_engine_version,
 )
 from vla_chess.dataset.observe import DEFAULT_FPS
+from vla_chess.dataset.start_flag import with_start_flag
 from vla_chess.sim.positions import (
     NeighbourKnobs,
     jitter_pieces,
@@ -45,7 +51,15 @@ from vla_chess.sim.positions import (
     random_board,
     single_pawn_position,
 )
-from vla_chess.sim.scene import DEFAULT_BOARD_POSE, PiecePlacement, PieceType
+from vla_chess.sim.scene import (
+    BIRDS_EYE_ARM_QPOS,
+    DEFAULT_BOARD_POSE,
+    PiecePlacement,
+    PieceType,
+    SceneDescription,
+    arm_joint_limits,
+    build_scene,
+)
 
 if TYPE_CHECKING:
     # writer imports lerobot, which lives only in the datagen env; keep it out of this module's
@@ -69,6 +83,9 @@ PIECE_JITTER_STREAM: Final = 1
 
 # Seed-sequence entry that keeps a slot's random board layout independent of its other draws.
 NEIGHBOUR_STREAM: Final = 2
+
+# Seed-sequence entry that keeps a slot's start pose independent of its other draws.
+START_STREAM: Final = 3
 
 # Exp 2 distance-specific labels. Image + state alone can't tell a one- from a two-square push from
 # the same start, so the distance has to ride in the language — which also probes grounding.
@@ -388,6 +405,7 @@ def generate_funnel(
     piece_jitter: float = 0.0,
     neighbours: NeighbourKnobs | None = None,
     first_slot: int = 0,
+    start: StartKnobs | None = None,
 ) -> dict[str, object]:
     """Generate one kept episode per (move, seed slot) through the sample-then-filter funnel.
 
@@ -432,6 +450,9 @@ def generate_funnel(
         first_slot: First slot to generate; the earlier slots are skipped. Each later slot is
             generated exactly as in the full pool, under the same index and capture directory, so
             the result extends a dataset holding the earlier slots.
+        start: When set, each slot begins its move from its own configuration around the resting
+            pose, drawn reproducibly from `master_seed` and the slot index and recorded in the
+            manifest; the move still ends at rest. None begins every move at rest.
 
     Returns:
         The yield manifest: slots generated, kept count, and per-move attempts/kept/reject tallies.
@@ -451,6 +472,11 @@ def generate_funnel(
     reason_totals: Counter[str] = Counter()
     piece_offsets: dict[str, dict[str, list[float]]] = {}
     layouts: dict[str, list[list[str]]] = {}
+    start_poses: dict[str, list[float]] = {}
+    limits = None
+    if start is not None:
+        model, scene_index = build_scene(SceneDescription())
+        limits = arm_joint_limits(model, scene_index)
     index = first_slot * len(moves)
     for slot in range(first_slot, seeds):
         for source, target in moves:
@@ -465,10 +491,22 @@ def generate_funnel(
                 print(f"{head} already captured, skipping", flush=True)
                 index += 1
                 continue
+            start_qpos = None
+            if start is not None:
+                assert limits is not None
+                start_qpos = sample_start_qpos(
+                    start,
+                    BIRDS_EYE_ARM_QPOS,
+                    limits,
+                    np.random.default_rng([master_seed, index, START_STREAM]),
+                )
+                start_poses[str(index)] = list(start_qpos)
             move = MoveSpec(
                 source=source,
                 target=target,
                 piece_type=PieceType.PAWN,
+                survey_qpos=BIRDS_EYE_ARM_QPOS,
+                start_qpos=start_qpos,
                 instruction_override=label(source, target),
             )
             board_pose = (
@@ -560,6 +598,8 @@ def generate_funnel(
         "piece_offsets": piece_offsets,
         "neighbours": None if neighbours is None else asdict(neighbours),
         "layouts": layouts,
+        "start": None if start is None else asdict(start),
+        "start_poses": start_poses,
         "dart": None if dart is None else asdict(dart),
         "dart_phase_gains": (
             None if dart is None else {ph.value: list(g) for ph, g in DART_PHASE_GAINS.items()}
@@ -581,7 +621,9 @@ def generate_funnel(
     return manifest
 
 
-def serialize(captures_root: Path, out: Path, repo_id: str | None = None) -> DatasetStats:
+def serialize(
+    captures_root: Path, out: Path, repo_id: str | None = None, *, start_flag: bool = False
+) -> DatasetStats:
     """Write every capture into one LeRobot dataset, in index order.
 
     The dataset is built in a temporary directory and swapped into `out` only once finalized,
@@ -592,6 +634,7 @@ def serialize(captures_root: Path, out: Path, repo_id: str | None = None) -> Dat
         out: Where the finished dataset goes; replaced if it already exists.
         repo_id: LeRobot repository id stamped into the dataset; the writer's default is used
             when omitted.
+        start_flag: Append the move-start flag (`dataset.start_flag`) to every frame's state.
 
     Returns:
         The episode and frame counts of the written dataset.
@@ -607,7 +650,8 @@ def serialize(captures_root: Path, out: Path, repo_id: str | None = None) -> Dat
         shutil.rmtree(staging)
     writer = LeRobotWriter(staging, repo_id=repo_id or DEFAULT_REPO_ID)
     for path in captures:
-        writer.add_episode(load_capture(path))
+        episode = load_capture(path)
+        writer.add_episode(with_start_flag(episode) if start_flag else episode)
     stats = writer.finalize()
 
     if out.exists():
@@ -825,6 +869,25 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="noise draws tried per slot before it is logged as a miss",
     )
     parser.add_argument(
+        "--start-flag",
+        action="store_true",
+        help="serialize every frame's state with the move-start flag appended: 1 until the arm "
+        "first leaves the pose the move began in, 0 after",
+    )
+    parser.add_argument(
+        "--start-spread",
+        type=float,
+        default=0.0,
+        help="with --funnel, begin each move from its own pose: every joint but the wrist roll is "
+        "offset uniformly within this many radians of rest. 0 begins every move at rest.",
+    )
+    parser.add_argument(
+        "--start-rest-fraction",
+        type=float,
+        default=0.0,
+        help="with --start-spread, the share of moves that still begin exactly at rest",
+    )
+    parser.add_argument(
         "--shard",
         default="0/1",
         help="with --funnel, 'i/n': generate only slots with index i mod n (combine with "
@@ -932,6 +995,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--square-task": args.square_task,
         "--piece-jitter": args.piece_jitter != 0.0,
         "--neighbours": args.neighbours,
+        "--start-spread": args.start_spread != 0.0,
     }
     if not args.funnel and any(funnel_only.values()):
         given = ", ".join(flag for flag, set_ in funnel_only.items() if set_)
@@ -954,6 +1018,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not 0.0 <= args.near_probability <= 1.0 or args.far_max < 0:
         print(
             "--near-probability must lie in [0, 1] and --far-max be non-negative", file=sys.stderr
+        )
+        return 2
+    if args.start_rest_fraction != 0.0 and args.start_spread == 0.0:
+        print("--start-rest-fraction only applies with --start-spread", file=sys.stderr)
+        return 2
+    if args.start_spread < 0.0 or not 0.0 <= args.start_rest_fraction <= 1.0:
+        print(
+            "--start-spread must be non-negative and --start-rest-fraction lie in [0, 1]",
+            file=sys.stderr,
         )
         return 2
     if args.piece_jitter < 0.0:
@@ -1020,6 +1093,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.neighbours
                 else None
             ),
+            start=(
+                StartKnobs(spread=args.start_spread, rest_fraction=args.start_rest_fraction)
+                if args.start_spread > 0.0
+                else None
+            ),
         )
         print(
             f"funnel kept {manifest['kept']}/{manifest['slots']} slots; "
@@ -1032,7 +1110,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not any(captures_root.glob("ep-*")):
             print(f"no episodes were kept under {captures_root}; nothing to serialize", flush=True)
             return 1
-        stats = serialize(captures_root, args.out, args.repo_id)
+        stats = serialize(captures_root, args.out, args.repo_id, start_flag=args.start_flag)
         print(
             f"wrote {stats.num_episodes} episodes, {stats.num_frames} frames to {args.out}",
             flush=True,
@@ -1071,7 +1149,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not any(captures_root.glob("ep-*")):
         print(f"no episodes were captured under {captures_root}; nothing to serialize", flush=True)
         return 1
-    stats = serialize(captures_root, args.out, args.repo_id)
+    stats = serialize(captures_root, args.out, args.repo_id, start_flag=args.start_flag)
     print(
         f"wrote {stats.num_episodes} episodes, {stats.num_frames} frames to {args.out}",
         flush=True,

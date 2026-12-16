@@ -322,3 +322,26 @@ class TestPlacementToWorld:
         np.testing.assert_allclose(
             data.xpos[index.piece_body_id["d7"]][:2], expected[:2], atol=1e-9
         )
+
+
+def test_pose_arm_puts_the_joints_and_their_actuators_at_the_pose() -> None:
+    from vla_chess.sim.scene import ARM_JOINT_NAMES, make_data, pose_arm
+
+    model, index = build_scene(SceneDescription())
+    data = make_data(model, index)
+    pose = tuple(value + 0.05 for value in index.arm_qpos)
+    pose_arm(model, data, index, pose)
+    for name, value in zip(ARM_JOINT_NAMES, pose, strict=True):
+        assert data.qpos[model.jnt_qposadr[index.arm_joint_id[name]]] == pytest.approx(value)
+        assert data.ctrl[index.arm_actuator_id[name]] == pytest.approx(value)
+
+
+def test_arm_joint_limits_are_the_models_ranges_in_joint_order() -> None:
+    from vla_chess.sim.scene import ARM_JOINT_NAMES, arm_joint_limits
+
+    model, index = build_scene(SceneDescription())
+    limits = arm_joint_limits(model, index)
+    assert len(limits) == len(ARM_JOINT_NAMES)
+    for name, (lo, hi) in zip(ARM_JOINT_NAMES, limits, strict=True):
+        assert (lo, hi) == tuple(model.jnt_range[index.arm_joint_id[name]])
+        assert lo < hi

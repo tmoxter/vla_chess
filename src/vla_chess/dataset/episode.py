@@ -9,6 +9,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Final, TypeVar
 
+import mujoco
 import numpy as np
 
 from vla_chess.control.executor import (
@@ -36,10 +37,12 @@ from vla_chess.sim.scene import (
     BoardPose,
     PiecePlacement,
     SceneDescription,
+    SceneIndex,
     build_scene,
     grip_radius,
     make_data,
     pinch_offset_for,
+    pose_arm,
 )
 
 ENGINE_VERSION_UNKNOWN: Final = "unknown"
@@ -170,6 +173,22 @@ def move_scene_description(
     )
 
 
+def start_state(model: mujoco.MjModel, index: SceneIndex, move: MoveSpec) -> mujoco.MjData:
+    """Build the state a move is executed from, with the arm where the move begins.
+
+    Args:
+        model: Scene model the move runs in.
+        index: Name-to-id lookup for the scene.
+        move: The move; its `begin_qpos` is where the arm starts.
+
+    Returns:
+        State at rest with the arm posed at the move's start, forward-evaluated.
+    """
+    data = make_data(model, index)
+    pose_arm(model, data, index, move.begin_qpos)
+    return data
+
+
 @dataclass(frozen=True)
 class DartKnobs:
     """How the kept episode's executed actions are perturbed (DART), when they are at all.
@@ -259,7 +278,7 @@ class EpisodeRunner:
         solver = VerticalGraspSolver(model, plan_data, index)
         plan = plan_move(spec, model, plan_data, index, solver, np.random.default_rng(seed))
 
-        data = make_data(model, index)
+        data = start_state(model, index, spec)
         executor = Executor(model, index, control_hz=self._control_hz)
         with Renderer(model, self._cameras) as renderer:
             recorder = ObservationRecorder(renderer, fps=self._fps, control_hz=self._control_hz)
@@ -355,7 +374,7 @@ class EpisodeRunner:
                 attempts.append(infeasible(candidate))
                 continue
             plan = hold_at_rest(plan, rest_hold)
-            dry = executor.run(make_data(model, index), plan, ik_abort=TILTED_IK_ABORT)
+            dry = executor.run(start_state(model, index, move), plan, ik_abort=TILTED_IK_ABORT)
             verdict = validate(candidate, quality, dry)
             attempts.append(verdict)
             if not verdict.accepted:
@@ -380,7 +399,7 @@ class EpisodeRunner:
         if dart is not None:
             for draw in range(dart.retries):
                 trial = executor.run(
-                    make_data(model, index),
+                    start_state(model, index, move),
                     kept,
                     ik_abort=TILTED_IK_ABORT,
                     action_noise=noise_for(draw),
@@ -391,7 +410,7 @@ class EpisodeRunner:
             else:
                 return FunnelOutcome(episode=None, attempts=tuple(attempts))
 
-        data = make_data(model, index)
+        data = start_state(model, index, move)
         with Renderer(model, self._cameras) as renderer:
             recorder = ObservationRecorder(renderer, fps=self._fps, control_hz=self._control_hz)
             result = executor.run(

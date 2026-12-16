@@ -66,6 +66,7 @@ def save_capture(directory: Path, ep: Episode) -> None:
         "source": ep.spec.source,
         "target": ep.spec.target,
         "piece_type": ep.spec.piece_type.value,
+        "start_qpos": None if ep.spec.start_qpos is None else list(ep.spec.start_qpos),
         "instruction": ep.instruction,
         "engine_version": ep.engine_version,
         "fps": ep.fps,
@@ -142,8 +143,14 @@ def load_capture(directory: Path) -> Episode:
         abort_reason=AbortReason(meta["abort_reason"]) if meta["abort_reason"] else None,
         diagnostics=diagnostics,
     )
+    # Captures written before moves could begin away from rest carry no start pose; every one of
+    # them began at rest.
+    start = meta.get("start_qpos")
     spec = MoveSpec(
-        source=meta["source"], target=meta["target"], piece_type=PieceType(meta["piece_type"])
+        source=meta["source"],
+        target=meta["target"],
+        piece_type=PieceType(meta["piece_type"]),
+        start_qpos=None if start is None else tuple(float(v) for v in start),  # type: ignore[arg-type]
     )
     return Episode(
         spec=spec,

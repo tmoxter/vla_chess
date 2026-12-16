@@ -530,10 +530,47 @@ def apply_resting_pose(model: mujoco.MjModel, data: mujoco.MjData, index: SceneI
         index: Name-to-id lookup for the scene, supplying the resting angles. A scene built
             with a custom pose therefore rests at that pose, not at the module default.
     """
-    for name, value in zip(ARM_JOINT_NAMES, index.arm_qpos, strict=True):
+    pose_arm(model, data, index, index.arm_qpos)
+
+
+def pose_arm(
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    index: SceneIndex,
+    qpos: tuple[float, float, float, float, float],
+) -> None:
+    """Put the arm at a configuration, with its actuators commanded to hold it there.
+
+    Args:
+        model: Scene model to run forward dynamics on.
+        data: State to pose, mutated in place. Only the arm's own addresses are written;
+            piece and board state are untouched.
+        index: Name-to-id lookup for the scene.
+        qpos: Arm joint angles in `ARM_JOINT_NAMES` order, radians.
+    """
+    for name, value in zip(ARM_JOINT_NAMES, qpos, strict=True):
         data.qpos[model.jnt_qposadr[index.arm_joint_id[name]]] = value
         data.ctrl[index.arm_actuator_id[name]] = value
     mujoco.mj_forward(model, data)
+
+
+def arm_joint_limits(model: mujoco.MjModel, index: SceneIndex) -> tuple[tuple[float, float], ...]:
+    """Read the arm's joint ranges off the model.
+
+    Args:
+        model: Scene model whose joint ranges to read.
+        index: Name-to-id lookup for the scene.
+
+    Returns:
+        One (lower, upper) pair per arm joint in `ARM_JOINT_NAMES` order, radians.
+    """
+    return tuple(
+        (
+            float(model.jnt_range[index.arm_joint_id[name]][0]),
+            float(model.jnt_range[index.arm_joint_id[name]][1]),
+        )
+        for name in ARM_JOINT_NAMES
+    )
 
 
 def make_data(model: mujoco.MjModel, index: SceneIndex) -> mujoco.MjData:

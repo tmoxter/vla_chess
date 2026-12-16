@@ -156,3 +156,38 @@ def test_engine_version_falls_back_when_git_is_absent(monkeypatch: pytest.Monkey
 
     monkeypatch.setattr(episode_module.subprocess, "run", boom)
     assert git_engine_version("none") == "none"
+
+
+def _arm(data: Any, model: Any, index: Any) -> tuple[float, ...]:
+    from vla_chess.sim.scene import ARM_JOINT_NAMES
+
+    return tuple(
+        float(data.qpos[model.jnt_qposadr[index.arm_joint_id[name]]]) for name in ARM_JOINT_NAMES
+    )
+
+
+def test_a_move_starts_at_rest_by_default() -> None:
+    from vla_chess.dataset.episode import start_state
+    from vla_chess.sim.scene import build_scene
+
+    move = pawn_move()
+    model, index = build_scene(
+        move_scene_description(move, starting_position(), DEFAULT_BOARD_POSE, BIRDS_EYE_ARM_QPOS)
+    )
+    np.testing.assert_allclose(
+        _arm(start_state(model, index, move), model, index), BIRDS_EYE_ARM_QPOS
+    )
+
+
+def test_a_move_with_a_start_pose_starts_there() -> None:
+    from dataclasses import replace
+
+    from vla_chess.dataset.episode import start_state
+    from vla_chess.sim.scene import build_scene
+
+    start = (*(v + 0.1 for v in BIRDS_EYE_ARM_QPOS[:4]), BIRDS_EYE_ARM_QPOS[4])
+    move = replace(pawn_move(), start_qpos=start)
+    model, index = build_scene(
+        move_scene_description(move, starting_position(), DEFAULT_BOARD_POSE, BIRDS_EYE_ARM_QPOS)
+    )
+    np.testing.assert_allclose(_arm(start_state(model, index, move), model, index), start)

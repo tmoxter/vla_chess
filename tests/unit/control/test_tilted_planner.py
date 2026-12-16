@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -72,3 +74,37 @@ def test_the_grasp_anchor_is_solved_toward_a_preferred_configuration(
     preferred = _plan(scene, grasp_prefer=turned)
     roll_gap = abs(preferred.hover_source_qpos[4] - turned[4])
     assert roll_gap < abs(survey.hover_source_qpos[4] - turned[4])
+
+
+START = (*(v + 0.1 for v in BIRDS_EYE_ARM_QPOS[:4]), BIRDS_EYE_ARM_QPOS[4])
+
+
+def _plan_move(scene: tuple[object, SceneIndex], move: MoveSpec) -> Plan:
+    model, index = scene
+    data = make_data(model, index)
+    solver = VerticalGraspSolver(model, data, index)
+    plan, _ = plan_tilted_move(move, model, data, index, solver, np.random.default_rng(0))
+    return plan
+
+
+def test_a_move_begins_at_rest_by_default(scene: tuple[object, SceneIndex]) -> None:
+    first = _plan_move(scene, MOVE).waypoints[0]
+    assert first.phase is Phase.SURVEY_START
+    assert first.qpos == MOVE.survey_qpos
+
+
+def test_a_move_begins_from_its_start_pose_and_ends_at_rest(
+    scene: tuple[object, SceneIndex],
+) -> None:
+    plan = _plan_move(scene, replace(MOVE, start_qpos=START))
+    assert plan.waypoints[0].phase is Phase.SURVEY_START
+    assert plan.waypoints[0].qpos == START
+    assert plan.waypoints[-1].phase is Phase.SURVEY_END
+    assert plan.waypoints[-1].qpos == MOVE.survey_qpos
+
+
+def test_the_start_pose_leaves_the_grasp_untouched(scene: tuple[object, SceneIndex]) -> None:
+    rest = _plan_move(scene, MOVE)
+    started = _plan_move(scene, replace(MOVE, start_qpos=START))
+    assert started.hover_source_qpos == rest.hover_source_qpos
+    np.testing.assert_allclose(_grasp(started), _grasp(rest))
