@@ -68,17 +68,25 @@ from vla_chess.cli.generate_dataset import (
 )
 from vla_chess.control.done import DoneDetector
 from vla_chess.control.executor import MAX_BYSTANDER_DRIFT, Executor
-from vla_chess.control.planner import MoveSpec
+from vla_chess.control.planner import ArmQpos, MoveSpec
+from vla_chess.control.sampling import StartKnobs, sample_start_qpos
 from vla_chess.dataset.episode import (
     WRIST_CAMERA,
     EpisodeRunner,
     git_engine_version,
     move_scene_description,
+    start_state,
 )
-from vla_chess.dataset.observe import DEFAULT_FPS
+from vla_chess.dataset.observe import (
+    DEFAULT_FPS,
+    FLAGGED_STATE_FEATURE_NAMES,
+    STATE_FEATURE_NAMES,
+)
 from vla_chess.dataset.rollouts import RecordedRollout, rollout_path, save_rollout
+from vla_chess.dataset.start_flag import MoveStartFlag
 from vla_chess.dataset.takeover import HIGH_RELEASE, GripTrace, mid_air_releases
 from vla_chess.rl.env import LIFT_CLEARANCE_M
+from vla_chess.rl.execution import ChunkSchedule
 from vla_chess.sensor.render import Renderer
 from vla_chess.sim.positions import (
     NeighbourKnobs,
@@ -92,8 +100,9 @@ from vla_chess.sim.scene import (
     BIRDS_EYE_ARM_QPOS,
     DEFAULT_BOARD_POSE,
     PiecePlacement,
+    SceneDescription,
+    arm_joint_limits,
     build_scene,
-    make_data,
 )
 from vla_chess.sim.snapshot import capture_state
 
@@ -163,6 +172,9 @@ class RolloutMetrics:
     placed_at_done: bool  # the piece stood on the target, released, on that frame
     displaced: tuple[str, ...]  # start squares of the other pieces moved past MAX_BYSTANDER_DRIFT
     source_offset: tuple[float, float]  # the moved pawn's offset from its square centre, metres
+    # Frame whose command first left the start pose past the move-start threshold; None if the
+    # policy never commanded a start.
+    flag_off_frame: int | None
 
 
 def wilson_interval(successes: int, total: int, z: float = 1.96) -> tuple[float, float, float]:
@@ -317,13 +329,88 @@ def rollout_board(
     return jitter_pieces(base, jitter, np.random.default_rng([index]))
 
 
+# Seed-sequence entry that keeps a rollout's start pose independent of its other draws.
+START_STREAM: Final = 3
+
+
+def rollout_start(
+    index: int, knobs: StartKnobs | None, limits: Sequence[tuple[float, float]]
+) -> ArmQpos | None:
+    """Draw the pose one rollout begins its move from.
+
+    Args:
+        index: The rollout's index, which seeds the draw so a rollout's start is reproducible.
+        knobs: The distribution of start poses around rest; None begins at rest.
+        limits: One (lower, upper) range per arm joint, radians, in `ARM_JOINT_NAMES` order.
+
+    Returns:
+        The start pose, or None when the rollout begins at rest.
+    """
+    if knobs is None:
+        return None
+    return sample_start_qpos(
+        knobs, BIRDS_EYE_ARM_QPOS, limits, np.random.default_rng([index, START_STREAM])
+    )
+
+
+def takes_start_flag(state_width: int) -> bool:
+    """Tell from a policy's state width whether it reads the move-start flag.
+
+    Args:
+        state_width: Entries in the policy's `observation.state` input.
+
+    Returns:
+        True for a state that carries the flag after the joints and jaw, False for one without.
+
+    Raises:
+        ValueError: If the width matches neither layout.
+    """
+    if state_width == len(FLAGGED_STATE_FEATURE_NAMES):
+        return True
+    if state_width == len(STATE_FEATURE_NAMES):
+        return False
+    raise ValueError(
+        f"a policy state of width {state_width} matches neither {STATE_FEATURE_NAMES} nor "
+        f"{FLAGGED_STATE_FEATURE_NAMES}"
+    )
+
+
+def observed_state(
+    state: np.ndarray, flag_value: float, start_flag: bool, hold: float | None
+) -> np.ndarray:
+    """Compose the state vector a policy observes on one frame.
+
+    Args:
+        state: Arm joints and jaw as the executor reads them.
+        flag_value: The move-start flag computed from the policy's commands so far.
+        start_flag: Whether the policy reads the flag after the joints and jaw.
+        hold: A fixed flag value, 0 or 1, observed in place of the computed one; None observes
+            the computed flag.
+
+    Returns:
+        The state alone for a policy without the flag, otherwise the state with the flag
+        appended.
+
+    Raises:
+        ValueError: If a flag is held for a policy without one, or held at neither 0 nor 1.
+    """
+    if hold is not None:
+        if not start_flag:
+            raise ValueError("a held start flag needs a policy that reads the flag")
+        if hold not in (0.0, 1.0):
+            raise ValueError(f"a held start flag must be 0 or 1, got {hold}")
+    if not start_flag:
+        return state
+    return np.append(state, flag_value if hold is None else hold)
+
+
 def _build_move_scene(
     spec: MoveSpec, pieces: Sequence[PiecePlacement] | None = None
 ) -> tuple[Any, Any, Any, Executor, int]:
     """Build the scene for a move and its executor, as the policy rollout sees it.
 
     Args:
-        spec: The move to build the scene for.
+        spec: The move to build the scene for; the arm starts at its `begin_qpos`.
         pieces: The board layout; the move's pawn alone on the board when None.
 
     Returns:
@@ -334,7 +421,7 @@ def _build_move_scene(
         pieces = single_pawn_position(spec.source)
     description = move_scene_description(spec, pieces, DEFAULT_BOARD_POSE, BIRDS_EYE_ARM_QPOS)
     model, index = build_scene(description)
-    data = make_data(model, index)
+    data = start_state(model, index, spec)
     executor = Executor(model, index)
     piece_body = index.piece_body_id[spec.source]
     return model, index, data, executor, piece_body
@@ -402,6 +489,8 @@ def _drive_once(
     reference: _Reference | None,
     record: Path | None = None,
     pieces: Sequence[PiecePlacement] | None = None,
+    start_flag: bool = False,
+    hold_flag: float | None = None,
 ) -> RolloutMetrics:
     """Drive one policy rollout of a move, logging grasp, placement and displacement.
 
@@ -420,6 +509,10 @@ def _drive_once(
         record: Directory to save the rollout's per-frame simulator snapshots under, as
             `rollout-<index>.npz`; nothing is saved when None.
         pieces: The board layout; the move's pawn alone on the board when None.
+        start_flag: Append the move-start flag to the state the policy observes, computed from
+            the commands it has sent since the move began at the spec's `begin_qpos`.
+        hold_flag: A fixed flag value, 0 or 1, observed in place of the computed one; None
+            observes the computed flag.
 
     Returns:
         The rollout's grasp/placement/displacement metrics.
@@ -436,6 +529,7 @@ def _drive_once(
     surface = index.board.surface_height
     instruction = spec.instruction()
     policy.reset()
+    flag = MoveStartFlag(spec.begin_qpos)
 
     joints: list[np.ndarray] = []
     snapshots: list[np.ndarray] = []
@@ -445,16 +539,21 @@ def _drive_once(
     grasped = lifted = False
     done = DoneDetector()
     placed_at_done = False
-    for _ in range(max_frames):
+    flag_off_frame: int | None = None
+    for frame_index in range(max_frames):
         if record is not None:
             snapshots.append(capture_state(model, data))
         frame = np.array(renderer.render(data)[WRIST_CAMERA.name], copy=True)
         state = executor._state(data)
         joints.append(state[:5].astype(np.float64))
-        obs = _observation(frame, state, instruction)
+        observed = observed_state(state, flag.value, start_flag, hold_flag)
+        obs = _observation(frame, observed, instruction)
         with torch.inference_mode():
             action = post(policy.select_action(pre(obs)))
         action_np = action.squeeze(0).to(torch.float32).cpu().numpy()
+        flag.command(action_np)
+        if flag_off_frame is None and flag.value == 0.0:
+            flag_off_frame = frame_index
         executor._write_ctrl(data, action_np[:5], float(action_np[5]))
         for _ in range(frame_substeps):
             mujoco.mj_step(model, data)
@@ -533,11 +632,32 @@ def _drive_once(
             MAX_BYSTANDER_DRIFT,
         ),
         source_offset=((0.0, 0.0) if pieces is None else placement_on(pieces, spec.source).offset),
+        flag_off_frame=flag_off_frame,
     )
 
 
 # --- worker-pool plumbing: each process loads the policy once and keeps it in a module global ---
 _WORKER: dict[str, Any] = {}
+
+
+def _schedule(
+    policy: Any, device: str, first_chunk_steps: int | None, zero_noise: bool
+) -> ChunkSchedule:
+    """Wrap a policy in the first-chunk length and the noise the sweep runs it with."""
+    import torch
+
+    steps = int(policy.config.n_action_steps)
+    shape = (1, int(policy.config.chunk_size), int(policy.config.max_action_dim))
+
+    def zeros() -> object:
+        return torch.zeros(shape, dtype=torch.float32, device=device)
+
+    return ChunkSchedule(
+        policy,
+        steps=steps,
+        first_steps=steps if first_chunk_steps is None else first_chunk_steps,
+        noise=zeros if zero_noise else None,
+    )
 
 
 def _init_worker(
@@ -556,14 +676,23 @@ def _init_worker(
     shared_board: bool = False,
     piece_jitter: float = 0.0,
     neighbours: NeighbourKnobs | None = None,
+    first_chunk_steps: int | None = None,
+    zero_noise: bool = False,
+    start: StartKnobs | None = None,
+    hold_flag: float | None = None,
 ) -> None:
     """Load the policy once in this worker process and cache it with the moves it drives."""
     if local_checkpoint is not None:
         policy, pre, post = _load_local(local_checkpoint, device)
     else:
         policy, pre, post = _load_policy(repo_id, revision, device)
+    start_flag = takes_start_flag(int(policy.config.input_features["observation.state"].shape[0]))
+    model, scene_index = build_scene(SceneDescription())
+    limits = arm_joint_limits(model, scene_index)
     if n_action_steps is not None:
         policy.config.n_action_steps = n_action_steps
+    if first_chunk_steps is not None or zero_noise:
+        policy = _schedule(policy, device, first_chunk_steps, zero_noise)
     _WORKER.update(
         policy=policy,
         pre=pre,
@@ -578,14 +707,19 @@ def _init_worker(
         max_frames=max_frames,
         frame_substeps=substeps_per_frame(fps),
         record=record,
+        start=start,
+        limits=limits,
+        start_flag=start_flag,
+        hold_flag=hold_flag,
     )
 
 
 def _run_index(index_label: int) -> RolloutMetrics:
     """Run one rollout in a pool worker using the process-cached policy.
 
-    Rollout `i` drives move `i` modulo the move list, so every move gets an even share. Each
-    move's expert reference is built the first time this worker drives it.
+    Rollout `i` drives move `i` modulo the move list, so every move gets an even share, from the
+    start pose drawn for `i`. Each move's expert reference is built the first time this worker
+    drives it, from rest.
     """
     w = _WORKER
     spec = w["specs"][index_label % len(w["specs"])]
@@ -595,11 +729,12 @@ def _run_index(index_label: int) -> RolloutMetrics:
         if key not in w["references"]:
             w["references"][key] = expert_reference(spec, w["fps"], pieces=w["pieces"])
         reference = w["references"][key]
+    started = replace(spec, start_qpos=rollout_start(index_label, w["start"], w["limits"]))
     return _drive_once(
         w["policy"],
         w["pre"],
         w["post"],
-        spec,
+        started,
         w["max_frames"],
         w["frame_substeps"],
         index_label,
@@ -613,6 +748,8 @@ def _run_index(index_label: int) -> RolloutMetrics:
             index_label,
             w["neighbours"],
         ),
+        w["start_flag"],
+        w["hold_flag"],
     )
 
 
@@ -672,6 +809,10 @@ def run_policy_sweep(args: argparse.Namespace) -> dict[str, Any]:
             if args.neighbours
             else None
         ),
+        args.first_chunk_steps,
+        args.zero_noise,
+        StartKnobs(spread=args.start_spread) if args.start_spread > 0.0 else None,
+        args.hold_start_flag,
     )
     started = time.monotonic()
     records: list[RolloutMetrics] = []
@@ -702,6 +843,10 @@ def run_policy_sweep(args: argparse.Namespace) -> dict[str, Any]:
     clean_p, clean_lo, clean_hi = wilson_interval(
         sum(r.placed_at_done and not r.displaced for r in records), n
     )
+    frozen_p, frozen_lo, frozen_hi = wilson_interval(
+        sum(r.flag_off_frame is None for r in records), n
+    )
+    off_frames = [r.flag_off_frame for r in records if r.flag_off_frame is not None]
 
     def summary(values: list[float]) -> dict[str, float]:
         a = np.asarray(values)
@@ -726,6 +871,7 @@ def run_policy_sweep(args: argparse.Namespace) -> dict[str, Any]:
                 "opened_mid_air": 0,
                 "placed_at_done": 0,
                 "displaced_other": 0,
+                "frozen": 0,
             },
         )
         tally["rollouts"] += 1
@@ -735,6 +881,7 @@ def run_policy_sweep(args: argparse.Namespace) -> dict[str, Any]:
         tally["opened_mid_air"] += int(r.opened_mid_air)
         tally["placed_at_done"] += int(r.placed_at_done)
         tally["displaced_other"] += int(bool(r.displaced))
+        tally["frozen"] += int(r.flag_off_frame is None)
 
     return {
         "mode": "policy_sweep",
@@ -757,11 +904,17 @@ def run_policy_sweep(args: argparse.Namespace) -> dict[str, Any]:
         "engine_version": git_engine_version(),
         "fps": args.fps,
         "n_action_steps": args.n_action_steps,
+        "first_chunk_steps": args.first_chunk_steps,
+        "zero_noise": args.zero_noise,
+        "start_spread": args.start_spread,
+        "hold_start_flag": args.hold_start_flag,
         "max_frames": args.max_frames,
         "rollouts": n,
         "workers": args.workers,
         "wall_seconds": round(time.monotonic() - started, 1),
         "grasp_rate": {"p": grasp_p, "ci95": [grasp_lo, grasp_hi]},
+        "frozen_rate": {"p": frozen_p, "ci95": [frozen_lo, frozen_hi]},
+        "flag_off_frame": summary([float(f) for f in off_frames]),
         "lift_rate": {"p": lift_p, "ci95": [lift_lo, lift_hi]},
         "placement_rate": {"p": place_p, "ci95": [place_lo, place_hi]},
         "opened_mid_air_rate": {"p": opened_p, "ci95": [opened_lo, opened_hi]},
@@ -933,6 +1086,33 @@ def main() -> None:
         type=int,
         default=None,
         help="override the policy's action-chunk horizon (e.g. 10)",
+    )
+    parser.add_argument(
+        "--first-chunk-steps",
+        type=int,
+        default=None,
+        help="actions executed from each rollout's first chunk; later chunks run --n-action-steps",
+    )
+    parser.add_argument(
+        "--start-spread",
+        type=float,
+        default=0.0,
+        help="begin each rollout from its own pose: every joint but the wrist roll offset "
+        "uniformly within this many radians of rest, drawn from the rollout index (an experiment; "
+        "rollouts begin at rest by default)",
+    )
+    parser.add_argument(
+        "--hold-start-flag",
+        type=float,
+        choices=(0.0, 1.0),
+        default=None,
+        help="show a policy that reads the move-start flag this fixed value instead of the one "
+        "computed from its commands (a diagnostic of what the flag drives)",
+    )
+    parser.add_argument(
+        "--zero-noise",
+        action="store_true",
+        help="integrate every chunk from zero noise instead of a fresh Gaussian draw",
     )
     parser.add_argument("--rollouts", type=int, default=1000, help="policy rollouts to run")
     parser.add_argument(

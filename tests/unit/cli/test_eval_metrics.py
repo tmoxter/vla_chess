@@ -5,17 +5,22 @@ import pytest
 
 from vla_chess.cli.eval_metrics import (
     displaced_pieces,
+    observed_state,
     rollout_board,
+    rollout_start,
     sweep_board,
     sweep_moves,
     sweep_specs,
+    takes_start_flag,
 )
 from vla_chess.cli.generate_dataset import (
     EXP2_TRAINED_MOVES,
     SINGLE_PAWN_INSTRUCTION,
     one_step_moves,
 )
+from vla_chess.control.sampling import StartKnobs
 from vla_chess.sim.positions import NeighbourKnobs, pawns_position, placement_on
+from vla_chess.sim.scene import BIRDS_EYE_ARM_QPOS
 
 
 def _args(**overrides: object) -> argparse.Namespace:
@@ -121,3 +126,60 @@ def test_a_rollout_board_with_neighbours_is_a_legal_layout_drawn_per_rollout() -
 def test_a_rollout_board_refuses_neighbours_on_a_fixed_sweep_board() -> None:
     with pytest.raises(ValueError):
         rollout_board("d7", "d6", pawns_position(["d7"]), 0.0, 0, neighbours=NeighbourKnobs())
+
+
+LIMITS = ((-2.0, 2.0), (-2.0, 2.0), (-2.0, 2.0), (-1.6, 1.6), (-3.0, 3.0))
+
+
+def test_a_rollout_starts_at_rest_without_start_knobs() -> None:
+    assert rollout_start(3, None, LIMITS) is None
+
+
+def test_a_rollout_start_is_drawn_per_rollout_and_reproducible() -> None:
+    knobs = StartKnobs(spread=0.2)
+    starts = [rollout_start(i, knobs, LIMITS) for i in range(5)]
+    assert all(start is not None for start in starts)
+    assert len(set(starts)) == 5
+    assert starts == [rollout_start(i, knobs, LIMITS) for i in range(5)]
+    offsets = np.array(starts) - np.array(BIRDS_EYE_ARM_QPOS)
+    assert np.all(np.abs(offsets) <= 0.2)
+
+
+@pytest.mark.parametrize(("width", "flagged"), [(6, False), (7, True)])
+def test_the_state_width_says_whether_the_policy_reads_the_start_flag(
+    width: int, flagged: bool
+) -> None:
+    assert takes_start_flag(width) is flagged
+
+
+def test_a_state_width_with_no_known_layout_is_refused() -> None:
+    with pytest.raises(ValueError, match="8"):
+        takes_start_flag(8)
+
+
+STATE = np.array([0.1, -1.2, 0.3, 1.5, -1.5, 12.0])
+
+
+def test_a_policy_without_the_flag_observes_the_bare_state() -> None:
+    np.testing.assert_array_equal(observed_state(STATE, 1.0, start_flag=False, hold=None), STATE)
+
+
+def test_a_flagged_policy_observes_the_live_flag_after_the_state() -> None:
+    observed = observed_state(STATE, 0.0, start_flag=True, hold=None)
+    np.testing.assert_array_equal(observed, [*STATE, 0.0])
+
+
+@pytest.mark.parametrize("hold", [0.0, 1.0])
+def test_a_held_flag_replaces_the_live_one(hold: float) -> None:
+    observed = observed_state(STATE, 1.0 - hold, start_flag=True, hold=hold)
+    assert observed[-1] == hold
+
+
+def test_holding_the_flag_for_a_policy_without_it_is_refused() -> None:
+    with pytest.raises(ValueError, match="flag"):
+        observed_state(STATE, 1.0, start_flag=False, hold=1.0)
+
+
+def test_a_held_flag_must_be_zero_or_one() -> None:
+    with pytest.raises(ValueError, match="0 or 1"):
+        observed_state(STATE, 1.0, start_flag=True, hold=0.5)

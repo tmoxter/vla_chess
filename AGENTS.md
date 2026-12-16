@@ -68,7 +68,8 @@ src/vla_chess/
   control/     planner (move -> waypoints) and executor (waypoints -> simulated motion)
   sensor/      what the policy sees: offscreen rendering
   dataset/     episode recording and training-trajectory production
-  rl/          reinforcement learning on the scene: the chunk-stepped move env and DSRL steering
+  rl/          reinforcement learning on the scene: the chunk-stepped move env, DSRL steering and
+               how much of each predicted chunk a policy executes
   train/       policy training: the learning-rate schedule, registered with lerobot
   viz/         output for humans: contact sheets, captions, video
   analysis/    instrumentation: benchmarks, probes and the reports under docs/
@@ -105,9 +106,12 @@ them is an experiment, not the norm, and should say so at the call site.
   than `mujoco.MjData(model)` directly — a bare `MjData` sits at the arm's XML home pose,
   which the policy should never observe from.
 
-Note that the arm is blind to ranks 7-8 and the a6/h6 corners at rest (46/64 squares in
-frustum) — its own home ranks. That is a property of the seat, not a bug, and the policy is
-expected to move to see them.
+Note that at rest every square centre is inside the wrist camera's view, but the jaws hide a
+piece on four squares: c7, e7, c8 and f8 (under 5% of a pawn visible). e8 and g8 are partly
+hidden, and rank 1 toward the a-file is partly cut off at the image edge. That is a property
+of the seat, not a bug, and the policy is expected to move to see them. A policy that cannot
+tell the start of a move from its end sits still at rest on exactly these squares, because the
+image offers no pawn to break the tie.
 
 - **Grasps are tilted, and the finger axis is the site's local x.** Pieces are picked up at
   whatever lean their square needs, set down slightly off vertical, and settle upright through
