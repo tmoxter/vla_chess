@@ -167,11 +167,11 @@ extra_checks = true
 module = ["mujoco", "mujoco.*", "scipy", "scipy.*"]
 ignore_missing_imports = true
 
-# lerobot, torch and huggingface_hub are only installed in the datagen/eval envs, but `mypy src`
-# runs in default; treat them as untyped third-party modules there rather than failing on the
-# missing import (they are imported lazily inside the eval-only rollout CLI).
+# lerobot, torch, huggingface_hub and safetensors are only installed in the datagen/eval envs, but
+# `mypy src` runs in default; treat them as untyped third-party modules there rather than failing on
+# the missing import (they are imported lazily inside the CLIs that need them).
 [[tool.mypy.overrides]]
-module = ["lerobot.*", "torch", "torch.*", "huggingface_hub"]
+module = ["lerobot.*", "torch", "torch.*", "huggingface_hub", "safetensors", "safetensors.*"]
 ignore_missing_imports = true
 
 # mlflow is only installed in the track env. Without it, mypy resolves `mlflow` to the repo's local
