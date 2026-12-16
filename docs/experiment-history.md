@@ -1,6 +1,6 @@
 # Experiment history: from closed-loop failure to ten pawn moves on cluttered boards
 
-**Period:** 2026-10-20 to 2026-12-14.
+**Period:** 2026-10-20 to 2026-12-16.
 **Task throughout:** SmolVLA (lerobot 0.6.1, fine-tuned from `lerobot/smolvla_base`, frozen vision
 encoder, wrist camera only) drives the SO-101 arm in MuJoCo to push a black pawn one square.
 
@@ -25,6 +25,7 @@ Datasets, checkpoints and evaluation reports live under `~/data/vla_chess/`.
 | 5. Pawn jittered inside its square | `d7d6-jitter` | 94% clean, grasp follows the pawn |
 | 6. Random neighbouring pieces | `d7d6-nb`, `d7d6-nb400`, `d7d6-nb400-warm` | 72% from scratch, **84%** warm-started |
 | 7. Ten moves on random boards | `m10-*` | 14/20 on d7→d6; **38.5%** clean over all ten moves |
+| 8. How chunks are executed; a move-start flag | `m10-nb400-cool` re-evaluated, `m10-flag` | **72%** clean over ten moves; the flag lowered it to 50% |
 
 The main lesson: phases 1–2 spent about six weeks on training-side fixes for what turned out to
 be a data problem, and inspecting the demonstrations themselves is what unblocked the project.
@@ -313,6 +314,47 @@ Data:
 - Datasets `chess_pawns_m10_nb`, `chess_pawns_m10_jit` and `chess_pawns_m10_nb400` on the
   network volume only.
 
+## 8. Chunk execution and a move-start flag (2026-12-15 to 2026-12-16)
+
+### 8.1 Executing the first chunk whole
+
+`rl/execution.py` sets how much of each predicted chunk the policy executes (`ChunkSchedule`).
+Evaluating `m10-nb400-cool` with the first chunk executed whole (50 steps), zero sampling noise
+and 25 steps per later chunk (`--first-chunk-steps 50 --zero-noise --n-action-steps 25`) raised
+it from 38.5% to **72%** clean over 200 rollouts. These flags are the evaluation default from
+here on.
+
+### 8.2 The move-start flag
+
+The remaining failures cluster on squares the jaws hide at rest (c7, e7): the start of a move and
+its end both show the arm at rest with no pawn in view, and the policy sometimes stays put.
+
+`m10-flag` [5f1c7294] added a seventh state entry that is on until the commanded arm first leaves
+the start pose by 0.05 rad, plus start poses drawn up to 0.3 rad from rest (30% exact rest). The
+model was `m10-nb400-cool` widened to the seven-entry state with the new input weights zeroed
+(`cli/widen_state.py`), then trained 7,500 steps on 3,987 new demos: 200 warmup, 4,800 at 1e-4,
+2,500 decaying to 2.5e-6.
+
+| 200 rollouts | Clean | Grasped |
+|---|---|---|
+| `m10-nb400-cool` | 70% | 81% |
+| `m10-flag`, 7.5k | 50% | 53.5% |
+| `m10-flag`, 5k (before the decay) | 36% | 39% |
+| flag held at 0 | 36.5% | 40.5% |
+| flag held at 1 | 9.5% | 68.5% |
+| random 0.3 rad starts | 64% | 71% |
+
+- **The policy reads the flag.** Held at 1, the hidden squares are grasped (c7 18/20, e7 19/20)
+  but the move never ends; held at 0, the freezes return.
+- **The switch-off rule recreates the ambiguity.** The first chunk dips about 5 mm, which crosses
+  0.05 rad while the arm still looks at rest. The flag goes off, the policy reads "move over", and
+  59 of 200 rollouts never leave rest (b7, c7, e7 above all).
+- **Count freezes by travel.** A rollout counts as frozen when the TCP moves less than 30 mm
+  overall; "the flag never switched off" misses freezes after a twitch.
+
+Data: `~/data/vla_chess/m10_flag/` (widened initial weights, the 7.5k checkpoint, every evaluation
+and the generation logs). The dataset `chess_pawns_m10_nb400_flag` is on the network volume only.
+
 ## Where this leaves us
 
 The working recipe so far:
@@ -325,14 +367,16 @@ The working recipe so far:
 - An explicit learning-rate schedule, with convergence judged by closed-loop evaluation of annealed
   checkpoints rather than by the end-of-run loss.
 
-**Next on the ladder:** 10 moves reach 38.5%, against 84% for one move. Closing that gap comes
-before all moves.
+**Next on the ladder:** 10 moves reach 72% under the chunk schedule, against 84% for one move.
+Any rule that switches a start flag off is fragile, in simulation and in a real game alike. The
+next design therefore removes the reason to tell start from end at rest: the policy learns to turn
+to a pose over the task's squares and decides from what it sees there, each move ends with a last
+look at that pose rather than at rest, and a seventh action entry says when the move is done.
 
 **Open questions:**
 - The ablation in section 3: instruction ambiguity or grasp inconsistency.
 - The 20k-step control and the mixed-data run from section 6.
 - Neighbour collisions as a failure mode: 21 of 200 rollouts on 10 moves.
-- Freezing at rest on cluttered boards (f5, e7), probably taught by the rest hold.
 - Why ranks 6/5 fail in closed loop despite an equal offline fit. Candidates: a smaller grasp
   tolerance at the farther squares, or drift into states the demos do not cover. A sweep of
   scripted grasp offsets on d7, d6 and f5 would separate the two.
