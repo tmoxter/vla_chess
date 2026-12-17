@@ -26,6 +26,7 @@ NEIGHBOUR_TYPES: Final = (
     PieceType.QUEEN,
 )
 NEIGHBOUR_TYPE_WEIGHTS: Final = (0.5, 0.125, 0.125, 0.125, 0.125)
+BLACK_PAWN_START_RANK: Final = "7"
 
 
 @dataclass(frozen=True)
@@ -153,10 +154,26 @@ def _squares_around(square: str) -> set[str]:
 
 
 def _path_squares(source: str, target: str) -> set[str]:
-    """List the squares a same-file push moves through, its target included."""
-    file, start, end = source[0], RANKS.index(source[1]), RANKS.index(target[1])
-    step = 1 if end > start else -1
-    return {f"{file}{RANKS[r]}" for r in range(start + step, end + step, step)}
+    """List the squares a black pawn's move passes through, its target included.
+
+    Args:
+        source: Square the pawn stands on.
+        target: Square it moves to: one rank down on its own or a neighbouring file, or two
+            ranks down its own file from rank 7.
+
+    Returns:
+        The target, plus the square it crosses on a two-square push.
+
+    Raises:
+        ValueError: If no black pawn can move from `source` to `target`.
+    """
+    files = FILES.index(target[0]) - FILES.index(source[0])
+    ranks = int(target[1]) - int(source[1])
+    if ranks == -1 and abs(files) <= 1:
+        return {target}
+    if ranks == -2 and files == 0 and source[1] == BLACK_PAWN_START_RANK:
+        return {f"{source[0]}{int(source[1]) - 1}", target}
+    raise ValueError(f"no black pawn moves from {source} to {target}")
 
 
 def _draw_piece(square: str, rng: np.random.Generator) -> PiecePlacement:
@@ -172,17 +189,19 @@ def _draw_piece(square: str, rng: np.random.Generator) -> PiecePlacement:
 def random_board(
     source: str, target: str, knobs: NeighbourKnobs, rng: np.random.Generator
 ) -> tuple[PiecePlacement, ...]:
-    """Lay out a board around a black pawn push, with the squares it moves through empty.
+    """Lay out a board around a black pawn move, with the squares it moves through empty.
 
     The pawn stands on `source`. Each square touching the source or the target, other than the
-    squares the push moves through, holds a piece with probability `knobs.near_probability`; one
+    squares the move passes through, holds a piece with probability `knobs.near_probability`; one
     king of each colour stands somewhere on the rest of the board, and up to `knobs.far_max`
     further pieces fill it. Whether the position could arise in a game is not considered. Pieces
     stand on their square centres.
 
     Args:
         source: Square of the black pawn to push, e.g. "d7".
-        target: Square on the same file the pawn is pushed to, e.g. "d6".
+        target: Square the pawn moves to: one square forward, two forward from rank 7, or
+            one diagonally forward, e.g. "d6", "d5" or "e6". The square ahead of a diagonal
+            move may hold a piece.
         knobs: How densely the board is filled.
         rng: Source of every draw, so a layout is reproducible from it.
 
@@ -190,7 +209,8 @@ def random_board(
         The layout, the pawn on `source` first.
 
     Raises:
-        ValueError: If a knob is out of range.
+        ValueError: If a knob is out of range, or no black pawn can move from `source` to
+            `target`.
     """
     if not 0.0 <= knobs.near_probability <= 1.0:
         raise ValueError(f"near_probability must lie in [0, 1], got {knobs.near_probability}")

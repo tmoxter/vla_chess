@@ -88,6 +88,36 @@ def test_random_board_stands_a_black_pawn_on_the_source_and_leaves_the_target_em
     assert {"d6", "d5"}.isdisjoint(p.square for p in pieces)
 
 
+@pytest.mark.parametrize("target", ["c6", "e6"])
+def test_random_board_leaves_a_diagonal_target_empty(target: str) -> None:
+    knobs = NeighbourKnobs(near_probability=1.0, far_max=8)
+    for seed in range(10):
+        pieces = random_board("d7", target, knobs, np.random.default_rng(seed))
+        assert target not in {p.square for p in pieces}
+
+
+def test_random_board_may_block_the_square_ahead_of_a_diagonal_move() -> None:
+    knobs = NeighbourKnobs(near_probability=1.0, far_max=0)
+    pieces = random_board("d7", "e6", knobs, np.random.default_rng(4))
+    assert "d6" in {p.square for p in pieces}
+
+
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [
+        ("d7", "d8"),  # backwards
+        ("d7", "f6"),  # two files across
+        ("d7", "c5"),  # a diagonal two ranks deep
+        ("d6", "d4"),  # a two-square push off the starting rank
+        ("d7", "d4"),  # three squares
+        ("d7", "e7"),  # sideways
+    ],
+)
+def test_random_board_rejects_a_move_no_black_pawn_can_make(source: str, target: str) -> None:
+    with pytest.raises(ValueError, match=f"{source}.*{target}"):
+        random_board(source, target, NeighbourKnobs(), np.random.default_rng(0))
+
+
 def test_random_board_puts_one_king_of_each_colour_on_the_board() -> None:
     pieces = random_board("d7", "d6", NeighbourKnobs(), np.random.default_rng(5))
     kings = sorted(p.color.value for p in pieces if p.piece_type is PieceType.KING)
