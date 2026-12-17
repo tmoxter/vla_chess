@@ -23,8 +23,9 @@ from vla_chess.control.planner import (
     PlanQuality,
     plan_tilted_move,
 )
+from vla_chess.grasp.look import LookInfeasible, LookView, solve_look, square_visibility
 from vla_chess.grasp.solver import MAX_TILT_DEG, VerticalGraspSolver
-from vla_chess.sim.scene import SceneIndex
+from vla_chess.sim.scene import BIRDS_EYE_ARM_QPOS, SceneIndex
 
 DEFAULT_ATTEMPTS: Final = 8
 
@@ -237,4 +238,115 @@ def sample_start_qpos(
     raise RuntimeError(
         f"no start pose within {knobs.spread} rad of rest landed clear of the joint limits "
         f"in {MAX_START_DRAWS} draws"
+    )
+
+
+@dataclass(frozen=True)
+class LookKnobs:
+    """The distribution of views a move is looked at from, over its two squares.
+
+    Attributes:
+        aim_jitter: Largest offset of the aim from the midpoint of the two squares, per board-plane
+            axis, metres.
+        aim_height: Height of the aim above the board surface, metres.
+        pitch_deg: Range the view's downward pitch is drawn from, degrees.
+        distance: Range the camera's distance from the aim is drawn from, metres.
+        image_v: Range the aim's image height is drawn from, -1 bottom edge to 1 top edge.
+        min_visible: Share of each square's visibility column a view has to see to be kept.
+        max_draws: Views drawn before the distribution is declared unusable for the move.
+    """
+
+    aim_jitter: float = 0.02
+    aim_height: float = 0.015
+    pitch_deg: tuple[float, float] = (65.0, 82.0)
+    distance: tuple[float, float] = (0.17, 0.24)
+    image_v: tuple[float, float] = (0.1, 0.5)
+    min_visible: float = 0.9
+    max_draws: int = 50
+
+    def __post_init__(self) -> None:
+        """Reject a distribution that is not one.
+
+        Raises:
+            ValueError: If a range is reversed or leaves its domain, the jitter is negative, the
+                visibility share leaves [0, 1], or no draw is allowed.
+        """
+        for name, (lo, hi), (floor, ceiling) in (
+            ("pitch_deg", self.pitch_deg, (0.0, 90.0)),
+            ("distance", self.distance, (1e-9, np.inf)),
+            ("image_v", self.image_v, (-1.0 + 1e-9, 1.0 - 1e-9)),
+        ):
+            if not floor <= lo <= hi <= ceiling:
+                raise ValueError(f"{name} must be an ordered range in [{floor}, {ceiling}]")
+        if self.aim_jitter < 0.0:
+            raise ValueError(f"aim_jitter must be non-negative, got {self.aim_jitter}")
+        if not 0.0 <= self.min_visible <= 1.0:
+            raise ValueError(f"min_visible must lie in [0, 1], got {self.min_visible}")
+        if self.max_draws < 1:
+            raise ValueError(f"max_draws must be at least 1, got {self.max_draws}")
+
+
+def draw_look_qpos(
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    index: SceneIndex,
+    source: str,
+    target: str,
+    knobs: LookKnobs,
+    rng: np.random.Generator,
+    *,
+    scale: float = 1.0,
+    ignore: int | None = None,
+    prefer: ArmQpos = BIRDS_EYE_ARM_QPOS,
+) -> ArmQpos:
+    """Draw a view over a move's two squares and solve the arm configuration that takes it.
+
+    Views are drawn until one is reachable and sees enough of both squares.
+
+    Args:
+        model: Scene model.
+        data: State of the scene; it is not modified.
+        index: Name-to-id lookup for the scene.
+        source: Square the piece moves from.
+        target: Square it moves to.
+        knobs: The distribution views are drawn from.
+        rng: Source of the draws.
+        scale: Size of the piece set; the visibility columns scale with it.
+        ignore: Body the visibility rays pass through: the moved piece, for a look at the end of
+            the move, when it no longer stands on its source.
+        prefer: Configuration the solver starts from and stays nearest to.
+
+    Returns:
+        Arm joint angles in `ARM_JOINT_NAMES` order, radians.
+
+    Raises:
+        LookInfeasible: If none of `knobs.max_draws` views is reachable and sees both squares.
+    """
+    a = np.asarray(index.board.square_to_world(source, index.board_pose), dtype=np.float64)
+    b = np.asarray(index.board.square_to_world(target, index.board_pose), dtype=np.float64)
+    middle = (a + b) / 2.0
+    for _ in range(knobs.max_draws):
+        offset = rng.uniform(-knobs.aim_jitter, knobs.aim_jitter, size=2)
+        view = LookView(
+            aim=(
+                float(middle[0] + offset[0]),
+                float(middle[1] + offset[1]),
+                float(middle[2] + knobs.aim_height),
+            ),
+            pitch_deg=float(rng.uniform(*knobs.pitch_deg)),
+            distance=float(rng.uniform(*knobs.distance)),
+            image_v=float(rng.uniform(*knobs.image_v)),
+        )
+        try:
+            qpos = solve_look(model, data, index, view, prefer)
+        except LookInfeasible:
+            continue
+        if all(
+            square_visibility(model, data, index, square, qpos, scale=scale, ignore=ignore)
+            >= knobs.min_visible
+            for square in (source, target)
+        ):
+            return qpos
+    raise LookInfeasible(
+        f"none of {knobs.max_draws} draws views {source} and {target} from a reachable pose"
     )

@@ -78,6 +78,7 @@ RELEASE_GAP: Final = 0.003
 
 class Phase(Enum):
     SURVEY_START = "survey_start"
+    LOOK = "look"
     APPROACH = "approach"
     DESCEND = "descend"
     GRASP = "grasp"
@@ -164,6 +165,14 @@ class MoveSpec:
     # The configuration the move begins from, held for `survey_dwell` before the approach; the
     # move still ends at `survey_qpos`. None begins at `survey_qpos`.
     start_qpos: ArmQpos | None = None
+    # A configuration that looks at the move's squares, turned to after the start and held for
+    # `look_dwell` before the approach. None goes straight from the start to the approach.
+    look_start_qpos: ArmQpos | None = None
+    # A configuration that looks at the squares again, where the move ends instead of
+    # `survey_qpos`. None ends at `survey_qpos`.
+    look_end_qpos: ArmQpos | None = None
+    look_duration: float = 1.5
+    look_dwell: float = 0.5
     approach_duration: float = 2.5
     descend_duration: float = 1.5
     grasp_duration: float = 1.2
@@ -183,9 +192,12 @@ class MoveSpec:
 
         Raises:
             ValueError: If the piece is asked to move to the square it already stands on, if
-                the hover height does not clear the grasp height, or if `piece_scale` is not
-                positive.
+                the hover height does not clear the grasp height, if `piece_scale` is not
+                positive, or if a look leg takes no time.
         """
+        for name in ("look_duration", "look_dwell"):
+            if getattr(self, name) <= 0.0:
+                raise ValueError(f"{name} must be positive, got {getattr(self, name)}")
         if self.piece_scale <= 0.0:
             raise ValueError(f"piece_scale must be positive, got {self.piece_scale}")
         if self.source == self.target:
@@ -194,6 +206,11 @@ class MoveSpec:
             raise ValueError(
                 f"hover height {self.hover_height} must sit above grasp height {self.grasp_height}"
             )
+
+    @property
+    def end_qpos(self) -> ArmQpos:
+        """The configuration the move ends at: `look_end_qpos` when set, else `survey_qpos`."""
+        return self.survey_qpos if self.look_end_qpos is None else self.look_end_qpos
 
     @property
     def begin_qpos(self) -> ArmQpos:
@@ -393,7 +410,10 @@ def plan_move(
 
     Raises:
         PlanInfeasible: If either anchor has no collision-free fingers-down pose.
+        ValueError: If the move asks for a look; only `plan_tilted_move` plans look legs.
     """
+    if spec.look_start_qpos is not None or spec.look_end_qpos is not None:
+        raise ValueError("look poses are planned by plan_tilted_move only")
     board, board_pose = index.board, index.board_pose
     # A piece rests its base on the playing surface, so the height the jaws close at is the
     # same number measured from the surface or from the piece's own foot.
@@ -619,8 +639,8 @@ def plan_tilted_move(
         release_gap: How far above the surface the foot is aimed at release.
         grasp_xy: World point in the board plane to grasp at, metres; the source square's centre
             when omitted. Set it for a piece that no longer stands where its square puts it.
-        grasp_prefer: Configuration the grasp anchor is picked nearest to in roll; the survey
-            pose when omitted, which is where every plan from rest arrives from.
+        grasp_prefer: Configuration the grasp anchor is picked nearest to in roll; when omitted,
+            the configuration the approach leaves from: the start look, or else the survey pose.
 
     Returns:
         The plan and a `PlanQuality` recording the lean and residual of each anchor.
@@ -645,7 +665,7 @@ def plan_tilted_move(
         rng,
         max_tilt_deg,
         grasp_tilt_target_deg,
-        prefer=spec.survey_qpos if grasp_prefer is None else grasp_prefer,
+        prefer=_arrival_qpos(spec) if grasp_prefer is None else grasp_prefer,
     )
     hover_src_xyz = _stand_off(grasp_xyz, src_axis, hover_along_axis)
 
@@ -699,8 +719,15 @@ def plan_tilted_move(
 
     src = (float(src_axis[0]), float(src_axis[1]), float(src_axis[2]))
     tgt = (float(tgt_axis[0]), float(tgt_axis[1]), float(tgt_axis[2]))
+    look: tuple[Waypoint, ...] = ()
+    if spec.look_start_qpos is not None:
+        look = (
+            Waypoint(Phase.LOOK, spec.look_duration, ready, qpos=spec.look_start_qpos),
+            Waypoint(Phase.LOOK, spec.look_dwell, ready, qpos=spec.look_start_qpos),
+        )
     waypoints = (
         Waypoint(Phase.SURVEY_START, spec.survey_dwell, ready, qpos=spec.begin_qpos),
+        *look,
         Waypoint(Phase.APPROACH, spec.approach_duration, ready, qpos=hover_src_tuple),
         Waypoint(
             Phase.DESCEND, spec.descend_duration, ready, position=src_stand, approach_axis=src
@@ -721,7 +748,7 @@ def plan_tilted_move(
         Waypoint(
             Phase.RETREAT, spec.retreat_duration, ready, position=hover_tgt_xyz, approach_axis=tgt
         ),
-        Waypoint(Phase.SURVEY_END, spec.return_duration, ready, qpos=spec.survey_qpos),
+        Waypoint(Phase.SURVEY_END, spec.return_duration, ready, qpos=spec.end_qpos),
     )
     plan = Plan(
         spec=spec,
@@ -737,6 +764,11 @@ def plan_tilted_move(
         place_residual=place_err,
     )
     return plan, quality
+
+
+def _arrival_qpos(spec: MoveSpec) -> ArmQpos:
+    """Name the configuration the approach leaves from: the start look, or else the survey pose."""
+    return spec.survey_qpos if spec.look_start_qpos is None else spec.look_start_qpos
 
 
 def total_duration(waypoints: tuple[Waypoint, ...]) -> float:

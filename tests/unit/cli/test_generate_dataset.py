@@ -6,8 +6,9 @@ import pytest
 
 from vla_chess.cli import generate_dataset
 from vla_chess.control.planner import MoveSpec
-from vla_chess.control.sampling import SampleKnobs, StartKnobs
+from vla_chess.control.sampling import LookKnobs, SampleKnobs, StartKnobs
 from vla_chess.dataset.episode import EpisodeRunner, FunnelOutcome
+from vla_chess.grasp.look import LookInfeasible
 from vla_chess.grasp.solver import GRASP_HEIGHT
 from vla_chess.sim.positions import NeighbourKnobs, pawns_position, random_board
 from vla_chess.sim.scene import DEFAULT_APPEARANCE, DEFAULT_BOARD_POSE, Appearance
@@ -32,6 +33,8 @@ class _FunnelCall:
     piece_scale: float
     grasp_height: float
     appearance: Appearance
+    look_start: tuple[float, ...] | None
+    look_end: tuple[float, ...] | None
 
 
 def _record_funnel_calls(monkeypatch: pytest.MonkeyPatch) -> list[_FunnelCall]:
@@ -63,6 +66,8 @@ def _record_funnel_calls(monkeypatch: pytest.MonkeyPatch) -> list[_FunnelCall]:
                 piece_scale=move.piece_scale,
                 grasp_height=move.grasp_height,
                 appearance=self._appearance,
+                look_start=move.look_start_qpos,
+                look_end=move.look_end_qpos,
             )
         )
         return FunnelOutcome(episode=None, attempts=())
@@ -283,6 +288,7 @@ def test_every_slot_holds_at_rest_for_the_hold_given(
         ["--shade-jitter", "0.1"],
         ["--funnel", "--piece-scale-jitter", "-0.1"],
         ["--funnel", "--square-pitch-jitter", "0.6"],
+        ["--look"],
     ],
 )
 def test_the_cli_refuses_options_it_would_otherwise_ignore(
@@ -568,3 +574,96 @@ def test_the_cli_draws_the_scene_variation_it_is_given() -> None:
 
 def test_the_cli_varies_nothing_by_default() -> None:
     assert generate_dataset.variation_knobs(generate_dataset.parse_args(["--funnel"])) is None
+
+
+def _record_look_draws(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]:
+    draws: list[dict[str, object]] = []
+
+    def fake_draw(
+        *args: object, scale: float = 1.0, ignore: int | None = None
+    ) -> tuple[float, ...]:
+        source, target, rng = args[3], args[4], args[6]
+        assert isinstance(rng, np.random.Generator)
+        draws.append({"move": f"{source}{target}", "ignore": ignore, "scale": scale})
+        return (float(rng.uniform()), 0.0, 0.0, 0.0, 1.0 if ignore is not None else 0.0)
+
+    monkeypatch.setattr(generate_dataset, "draw_look_qpos", fake_draw)
+    return draws
+
+
+def test_every_slot_moves_without_looks_by_default(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen = _record_funnel_calls(monkeypatch)
+    manifest = generate_dataset.generate_funnel(
+        [("d7", "d6")], 2, SampleKnobs(attempts=1), tmp_path, 0, 30.0
+    )
+    assert all(c.look_start is None and c.look_end is None for c in seen)
+    assert manifest["look"] is None
+    assert manifest["look_poses"] == {}
+
+
+def test_each_slot_looks_at_its_move_before_and_after_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen = _record_funnel_calls(monkeypatch)
+    draws = _record_look_draws(monkeypatch)
+    manifest = generate_dataset.generate_funnel(
+        [("d7", "d6"), ("e7", "e5")],
+        2,
+        SampleKnobs(attempts=1),
+        tmp_path,
+        0,
+        30.0,
+        look=LookKnobs(),
+    )
+    assert [d["move"] for d in draws] == ["d7d6", "d7d6", "e7e5", "e7e5"] * 2
+    # The start look sees the pawn where it stands; the end look lets it through on its source.
+    assert [d["ignore"] is None for d in draws] == [True, False] * 4
+    for index, call in enumerate(seen):
+        assert call.look_start is not None and call.look_start[4] == 0.0
+        assert call.look_end is not None and call.look_end[4] == 1.0
+        recorded = manifest["look_poses"][str(index)]
+        assert recorded == {"start": list(call.look_start), "end": list(call.look_end)}
+    assert len({c.look_start for c in seen}) == len(seen)
+    assert manifest["look"]["min_visible"] == LookKnobs().min_visible
+
+
+def test_the_looks_check_visibility_at_the_slots_piece_size(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen = _record_funnel_calls(monkeypatch)
+    draws = _record_look_draws(monkeypatch)
+    generate_dataset.generate_funnel(
+        [("d7", "d6")],
+        1,
+        SampleKnobs(attempts=1),
+        tmp_path,
+        0,
+        30.0,
+        look=LookKnobs(),
+        variation=VARIATION,
+    )
+    assert draws[0]["scale"] == seen[0].piece_scale != 1.0
+
+
+def test_a_slot_whose_move_cannot_be_looked_at_is_logged_as_a_miss(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen = _record_funnel_calls(monkeypatch)
+
+    def no_view(*_args: object, **_kwargs: object) -> tuple[float, ...]:
+        raise LookInfeasible("no view")
+
+    monkeypatch.setattr(generate_dataset, "draw_look_qpos", no_view)
+    manifest = generate_dataset.generate_funnel(
+        [("d7", "d6")], 2, SampleKnobs(attempts=1), tmp_path, 0, 30.0, look=LookKnobs()
+    )
+    assert seen == []
+    assert manifest["kept"] == 0
+    assert manifest["reason_totals"] == {"look_infeasible": 2}
+
+
+def test_the_cli_looks_at_every_move_when_asked() -> None:
+    args = generate_dataset.parse_args(["--funnel", "--look"])
+    assert args.look

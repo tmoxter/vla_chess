@@ -127,6 +127,12 @@ def test_move_spec_rejects_a_null_move() -> None:
         MoveSpec(source="d7", target="d7", piece_type=PieceType.PAWN)
 
 
+def test_the_fingers_down_planner_refuses_a_move_with_a_look() -> None:
+    look = (0.15, -1.10, 0.55, 1.57, -1.52)
+    with pytest.raises(ValueError, match="look"):
+        stub_plan(look_start_qpos=look)
+
+
 def test_move_spec_rejects_a_sizeless_piece() -> None:
     with pytest.raises(ValueError, match="piece_scale"):
         MoveSpec(source="d7", target="d6", piece_type=PieceType.PAWN, piece_scale=0.0)

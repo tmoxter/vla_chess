@@ -108,3 +108,48 @@ def test_the_start_pose_leaves_the_grasp_untouched(scene: tuple[object, SceneInd
     started = _plan_move(scene, replace(MOVE, start_qpos=START))
     assert started.hover_source_qpos == rest.hover_source_qpos
     np.testing.assert_allclose(_grasp(started), _grasp(rest))
+
+
+LOOK_START = (0.15, -1.10, 0.55, 1.57, -1.52)
+LOOK_END = (0.10, -1.05, 0.50, 1.55, -1.50)
+
+
+def test_a_move_with_a_look_turns_to_it_and_dwells_before_the_approach(
+    scene: tuple[object, SceneIndex],
+) -> None:
+    move = replace(MOVE, look_start_qpos=LOOK_START)
+    phases = [w.phase for w in _plan_move(scene, move).waypoints]
+    assert phases[:4] == [Phase.SURVEY_START, Phase.LOOK, Phase.LOOK, Phase.APPROACH]
+    turn, dwell = _plan_move(scene, move).waypoints[1:3]
+    assert turn.qpos == LOOK_START and dwell.qpos == LOOK_START
+    assert turn.duration == move.look_duration
+    assert dwell.duration == move.look_dwell
+
+
+def test_a_move_with_an_end_look_returns_to_it_rather_than_to_rest(
+    scene: tuple[object, SceneIndex],
+) -> None:
+    plan = _plan_move(scene, replace(MOVE, look_start_qpos=LOOK_START, look_end_qpos=LOOK_END))
+    assert plan.waypoints[-1].phase is Phase.SURVEY_END
+    assert plan.waypoints[-1].qpos == LOOK_END
+
+
+def test_a_move_without_looks_has_no_look_leg(scene: tuple[object, SceneIndex]) -> None:
+    assert Phase.LOOK not in {w.phase for w in _plan_move(scene, MOVE).waypoints}
+
+
+def test_the_grasp_roll_is_chosen_from_the_look_the_approach_leaves(
+    scene: tuple[object, SceneIndex],
+) -> None:
+    turned_look = (*LOOK_START[:4], LOOK_START[4] + np.pi)
+    plan = _plan_move(scene, replace(MOVE, look_start_qpos=turned_look))
+    rest = _plan_move(scene, MOVE)
+    assert abs(plan.hover_source_qpos[4] - turned_look[4]) < abs(
+        rest.hover_source_qpos[4] - turned_look[4]
+    )
+
+
+@pytest.mark.parametrize("field", ["look_duration", "look_dwell"])
+def test_a_look_leg_must_take_time(field: str) -> None:
+    with pytest.raises(ValueError, match=field):
+        replace(MOVE, **{field: 0.0})

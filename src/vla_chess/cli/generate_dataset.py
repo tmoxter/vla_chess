@@ -28,11 +28,13 @@ from vla_chess.analysis.reachability import (
     sample_board_pose,
 )
 from vla_chess.control.executor import DART_PHASE_GAINS, PROGRESS_GATES, ROLL_HOLD
-from vla_chess.control.planner import MoveSpec, PlanInfeasible
+from vla_chess.control.planner import ArmQpos, MoveSpec, PlanInfeasible
 from vla_chess.control.sampling import (
     DEFAULT_ATTEMPTS,
+    LookKnobs,
     SampleKnobs,
     StartKnobs,
+    draw_look_qpos,
     sample_start_qpos,
 )
 from vla_chess.dataset.capture import load_capture, save_capture
@@ -41,9 +43,11 @@ from vla_chess.dataset.episode import (
     DartKnobs,
     EpisodeRunner,
     git_engine_version,
+    move_scene_description,
 )
 from vla_chess.dataset.observe import DEFAULT_FPS
 from vla_chess.dataset.start_flag import with_start_flag
+from vla_chess.grasp.look import LookInfeasible
 from vla_chess.grasp.solver import GRASP_HEIGHT
 from vla_chess.sim.positions import (
     NeighbourKnobs,
@@ -55,11 +59,13 @@ from vla_chess.sim.positions import (
 from vla_chess.sim.scene import (
     BIRDS_EYE_ARM_QPOS,
     DEFAULT_BOARD_POSE,
+    BoardPose,
     PiecePlacement,
     PieceType,
     SceneDescription,
     arm_joint_limits,
     build_scene,
+    make_data,
 )
 from vla_chess.sim.variation import SceneVariation, VariationKnobs, sample_variation
 
@@ -92,6 +98,12 @@ START_STREAM: Final = 3
 # Seed-sequence entry that keeps a slot's board size, piece size and shades independent of its
 # other draws.
 VARIATION_STREAM: Final = 4
+
+# Seed-sequence entry that keeps a slot's look poses independent of its other draws.
+LOOK_STREAM: Final = 5
+
+# Reject reason of a slot whose move no drawn view could look at.
+LOOK_INFEASIBLE: Final = "look_infeasible"
 
 # Exp 2 distance-specific labels. Image + state alone can't tell a one- from a two-square push from
 # the same start, so the distance has to ride in the language — which also probes grounding.
@@ -413,6 +425,7 @@ def generate_funnel(
     first_slot: int = 0,
     start: StartKnobs | None = None,
     variation: VariationKnobs | None = None,
+    look: LookKnobs | None = None,
 ) -> dict[str, object]:
     """Generate one kept episode per (move, seed slot) through the sample-then-filter funnel.
 
@@ -464,6 +477,11 @@ def generate_funnel(
             piece shades, reproducibly from `master_seed` and the slot index, and records them in
             the manifest; the expert grips the piece at a height scaled with it. None builds
             every slot at the nominal sizes and shades.
+        look: When set, each slot draws a view over its move's squares to turn to after the
+            start and another to end the move at instead of rest, reproducibly from
+            `master_seed` and the slot index, both seeing the squares past the slot's own pieces,
+            and records them in the manifest. A slot no view of which is found is logged as a
+            miss. None moves straight from the start and ends at rest.
 
     Returns:
         The yield manifest: slots generated, kept count, and per-move attempts/kept/reject tallies.
@@ -485,6 +503,7 @@ def generate_funnel(
     layouts: dict[str, list[list[str]]] = {}
     start_poses: dict[str, list[float]] = {}
     variations: dict[str, dict[str, object]] = {}
+    look_poses: dict[str, dict[str, list[float]]] = {}
     limits = None
     if start is not None:
         model, scene_index = build_scene(SceneDescription())
@@ -558,6 +577,25 @@ def generate_funnel(
             )
             if piece_jitter > 0.0:
                 piece_offsets[str(index)] = {p.square: list(p.offset) for p in pieces}
+            if look is not None:
+                try:
+                    look_start, look_end = _draw_looks(
+                        move,
+                        pieces,
+                        board_pose,
+                        drawn,
+                        look,
+                        np.random.default_rng([master_seed, index, LOOK_STREAM]),
+                    )
+                except LookInfeasible as error:
+                    print(f"{head} {error}, skipping", flush=True)
+                    stats.slots += 1
+                    stats.rejects[LOOK_INFEASIBLE] += 1
+                    reason_totals[LOOK_INFEASIBLE] += 1
+                    index += 1
+                    continue
+                move = replace(move, look_start_qpos=look_start, look_end_qpos=look_end)
+                look_poses[str(index)] = {"start": list(look_start), "end": list(look_end)}
             runner = EpisodeRunner(
                 fps=fps,
                 pieces=pieces,
@@ -624,6 +662,8 @@ def generate_funnel(
         "start_poses": start_poses,
         "variation": None if variation is None else asdict(variation),
         "variations": variations,
+        "look": None if look is None else asdict(look),
+        "look_poses": look_poses,
         "dart": None if dart is None else asdict(dart),
         "dart_phase_gains": (
             None if dart is None else {ph.value: list(g) for ph, g in DART_PHASE_GAINS.items()}
@@ -643,6 +683,55 @@ def generate_funnel(
         name = name.replace(".json", f"-shard{shard[0]}of{shard[1]}.json")
     (captures_root / name).write_text(json.dumps(manifest, indent=2))
     return manifest
+
+
+def _draw_looks(
+    move: MoveSpec,
+    pieces: Sequence[PiecePlacement],
+    board_pose: BoardPose,
+    drawn: SceneVariation,
+    knobs: LookKnobs,
+    rng: np.random.Generator,
+) -> tuple[ArmQpos, ArmQpos]:
+    """Draw the views a slot turns to before its move and ends at after it.
+
+    Both are solved in the slot's own scene, so its other pieces count as occluders. The end
+    view lets the moved piece through on its source, where it no longer stands by then.
+
+    Args:
+        move: The slot's move.
+        pieces: The slot's board layout.
+        board_pose: The slot's board placement and square pitch.
+        drawn: The slot's sizes and shades.
+        knobs: The distribution views are drawn from.
+        rng: Source of the draws.
+
+    Returns:
+        The start look and the end look, arm joint angles in `ARM_JOINT_NAMES` order.
+
+    Raises:
+        LookInfeasible: If no drawn view sees both squares from a reachable pose.
+    """
+    description = move_scene_description(
+        move, pieces, board_pose, BIRDS_EYE_ARM_QPOS, drawn.appearance
+    )
+    model, scene_index = build_scene(description)
+    data = make_data(model, scene_index)
+    source, target = move.source, move.target
+    scale = drawn.piece_scale
+    start = draw_look_qpos(model, data, scene_index, source, target, knobs, rng, scale=scale)
+    end = draw_look_qpos(
+        model,
+        data,
+        scene_index,
+        source,
+        target,
+        knobs,
+        rng,
+        scale=scale,
+        ignore=scene_index.piece_body_id[source],
+    )
+    return start, end
 
 
 def _variation_record(drawn: SceneVariation) -> dict[str, object]:
@@ -814,6 +903,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=0.0,
         help="with --funnel, stand every piece up to this many metres off its square centre, drawn "
         "per slot; the expert grasps the pawn where it stands. 0 (default) centres every piece.",
+    )
+    parser.add_argument(
+        "--look",
+        action="store_true",
+        help="with --funnel, turn to a drawn view of the move's squares after the start and end "
+        "the move at another instead of at rest; pair it with --rest-hold for the final look",
     )
     parser.add_argument(
         "--square-pitch-jitter",
@@ -1078,6 +1173,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--piece-jitter": args.piece_jitter != 0.0,
         "--neighbours": args.neighbours,
         "--start-spread": args.start_spread != 0.0,
+        "--look": args.look,
         "--square-pitch-jitter": args.square_pitch_jitter != 0.0,
         "--piece-scale-jitter": args.piece_scale_jitter != 0.0,
         "--shade-jitter": args.shade_jitter != 0.0,
@@ -1190,6 +1286,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 else None
             ),
             variation=variation,
+            look=LookKnobs() if args.look else None,
         )
         print(
             f"funnel kept {manifest['kept']}/{manifest['slots']} slots; "

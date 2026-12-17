@@ -161,6 +161,7 @@ class ProgressGate:
 # transits and hover-height legs only need to stay near the path, so their gate stops a runaway.
 PROGRESS_GATES: Final[dict[Phase, ProgressGate]] = {
     Phase.SURVEY_START: ProgressGate(lateral=0.030, vertical=0.030),
+    Phase.LOOK: ProgressGate(lateral=0.030, vertical=0.030),
     Phase.APPROACH: ProgressGate(lateral=0.030, vertical=0.030),
     Phase.DESCEND: ProgressGate(lateral=0.0025, vertical=0.004),
     Phase.GRASP: ProgressGate(lateral=0.0025, vertical=0.003),
@@ -189,6 +190,7 @@ MAX_GATE_WAIT: Final = 3.0
 # transits, and the gates add ~0.3 s per episode.
 DART_PHASE_GAINS: Final[dict[Phase, tuple[float, float]]] = {
     Phase.SURVEY_START: (1.0, 1.0),
+    Phase.LOOK: (1.0, 1.0),
     Phase.APPROACH: (1.0, 0.15),
     Phase.DESCEND: (0.1, 0.1),
     Phase.GRASP: (0.1, 0.1),
