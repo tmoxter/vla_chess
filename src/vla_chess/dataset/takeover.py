@@ -24,7 +24,7 @@ from vla_chess.control.recovery import (
     NotNearTarget,
     Situation,
     assess,
-    hold_at_rest,
+    hold_at_end,
     plan_recovery,
     recovery_candidates,
 )
@@ -403,7 +403,7 @@ class TakeoverRunner:
             except PlanInfeasible:
                 rejects[PLAN_INFEASIBLE] += 1
                 continue
-            plan = hold_at_rest(plan, self._rest_hold)
+            plan = hold_at_end(plan, self._rest_hold)
             attempts += 1
             watch = grip_recorder()
             dry = executor.run(

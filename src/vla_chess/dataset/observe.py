@@ -24,6 +24,9 @@ STATE_FEATURE_NAMES: Final = (*ARM_JOINT_NAMES, "gripper")
 # A state that also carries the move-start flag (`dataset.start_flag`), appended last.
 FLAGGED_STATE_FEATURE_NAMES: Final = (*STATE_FEATURE_NAMES, "move_start")
 
+# An action that also carries the done label (`dataset.done_label`), appended last.
+DONE_ACTION_FEATURE_NAMES: Final = (*STATE_FEATURE_NAMES, "done")
+
 # The buffer is capped so a runaway episode raises rather than growing until the process dies. The
 # ceiling is a *duration*, not a frame count: the historical 400-frame cap was 40 s at the 10 fps
 # baseline (docs/render-budget.md, measured on a 4 GB host). Capping by frame count alone silently

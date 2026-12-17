@@ -7,7 +7,9 @@ been conflating:
   * **grasp** — did the policy ever close both jaws on the piece (and lift it), and
   * **placement** — did the piece come to rest, upright, on the target square, and
   * **placement at done** — was it standing there when the arm, having let go of it, came back
-    to rest (`control.done`): the score a deployment without a fixed episode length would get.
+    to rest (`control.done`): the score a deployment without a fixed episode length would get,
+  * **placement at said done** — for a policy that predicts the done label, was it standing
+    there when the policy said the move was done; the rollout ends on that frame.
 
 and it measures **trajectory displacement** of each policy rollout against the scripted expert's
 trajectory for the same move (joint-space and TCP-space, plus terminal piece error).
@@ -66,7 +68,7 @@ from vla_chess.cli.generate_dataset import (
     parse_moves,
     square_instruction,
 )
-from vla_chess.control.done import DoneDetector
+from vla_chess.control.done import DoneDetector, PredictedDone
 from vla_chess.control.executor import MAX_BYSTANDER_DRIFT, Executor
 from vla_chess.control.planner import ArmQpos, MoveSpec
 from vla_chess.control.sampling import StartKnobs, sample_start_qpos
@@ -79,6 +81,7 @@ from vla_chess.dataset.episode import (
 )
 from vla_chess.dataset.observe import (
     DEFAULT_FPS,
+    DONE_ACTION_FEATURE_NAMES,
     FLAGGED_STATE_FEATURE_NAMES,
     STATE_FEATURE_NAMES,
 )
@@ -175,6 +178,10 @@ class RolloutMetrics:
     # Frame whose command first left the start pose past the move-start threshold; None if the
     # policy never commanded a start.
     flag_off_frame: int | None
+    # Frame the policy said the move was done on (`control.done.PredictedDone`); the rollout ends
+    # there. None if it never did or does not predict done.
+    said_done_frame: int | None = None
+    placed_at_said_done: bool = False  # the piece stood on the target, released, on that frame
 
 
 def wilson_interval(successes: int, total: int, z: float = 1.96) -> tuple[float, float, float]:
@@ -375,6 +382,29 @@ def takes_start_flag(state_width: int) -> bool:
     )
 
 
+def predicts_done(action_width: int) -> bool:
+    """Tell from a policy's action width whether it predicts the done label.
+
+    Args:
+        action_width: Entries in the policy's `action` output.
+
+    Returns:
+        True for an action that carries the done label after the joints and jaw, False for one
+        without.
+
+    Raises:
+        ValueError: If the width matches neither layout.
+    """
+    if action_width == len(DONE_ACTION_FEATURE_NAMES):
+        return True
+    if action_width == len(STATE_FEATURE_NAMES):
+        return False
+    raise ValueError(
+        f"a policy action of width {action_width} matches neither {STATE_FEATURE_NAMES} nor "
+        f"{DONE_ACTION_FEATURE_NAMES}"
+    )
+
+
 def observed_state(
     state: np.ndarray, flag_value: float, start_flag: bool, hold: float | None
 ) -> np.ndarray:
@@ -491,6 +521,7 @@ def _drive_once(
     pieces: Sequence[PiecePlacement] | None = None,
     start_flag: bool = False,
     hold_flag: float | None = None,
+    says_done: bool = False,
 ) -> RolloutMetrics:
     """Drive one policy rollout of a move, logging grasp, placement and displacement.
 
@@ -513,6 +544,8 @@ def _drive_once(
             the commands it has sent since the move began at the spec's `begin_qpos`.
         hold_flag: A fixed flag value, 0 or 1, observed in place of the computed one; None
             observes the computed flag.
+        says_done: The policy's action carries the done label last; the rollout ends on the
+            frame `PredictedDone` fires instead of running to `max_frames`.
 
     Returns:
         The rollout's grasp/placement/displacement metrics.
@@ -539,6 +572,8 @@ def _drive_once(
     grasped = lifted = False
     done = DoneDetector()
     placed_at_done = False
+    said = PredictedDone()
+    placed_at_said_done = False
     flag_off_frame: int | None = None
     for frame_index in range(max_frames):
         if record is not None:
@@ -568,6 +603,9 @@ def _drive_once(
                 lifted = True
         if done.done_frame is None and done.update(executor._arm_qpos(data), holding):
             placed_at_done = bool(executor.placement(data, spec.source, spec.target).placed)
+        if says_done and said.update(float(action_np[len(STATE_FEATURE_NAMES)])):
+            placed_at_said_done = bool(executor.placement(data, spec.source, spec.target).placed)
+            break
 
     releases = mid_air_releases(
         GripTrace(
@@ -633,6 +671,8 @@ def _drive_once(
         ),
         source_offset=((0.0, 0.0) if pieces is None else placement_on(pieces, spec.source).offset),
         flag_off_frame=flag_off_frame,
+        said_done_frame=said.done_frame,
+        placed_at_said_done=placed_at_said_done,
     )
 
 
@@ -687,6 +727,7 @@ def _init_worker(
     else:
         policy, pre, post = _load_policy(repo_id, revision, device)
     start_flag = takes_start_flag(int(policy.config.input_features["observation.state"].shape[0]))
+    says_done = predicts_done(int(policy.config.output_features["action"].shape[0]))
     model, scene_index = build_scene(SceneDescription())
     limits = arm_joint_limits(model, scene_index)
     if n_action_steps is not None:
@@ -711,6 +752,7 @@ def _init_worker(
         limits=limits,
         start_flag=start_flag,
         hold_flag=hold_flag,
+        says_done=says_done,
     )
 
 
@@ -750,6 +792,7 @@ def _run_index(index_label: int) -> RolloutMetrics:
         ),
         w["start_flag"],
         w["hold_flag"],
+        w["says_done"],
     )
 
 
@@ -847,6 +890,18 @@ def run_policy_sweep(args: argparse.Namespace) -> dict[str, Any]:
         sum(r.flag_off_frame is None for r in records), n
     )
     off_frames = [r.flag_off_frame for r in records if r.flag_off_frame is not None]
+    said_p, said_lo, said_hi = wilson_interval(
+        sum(r.said_done_frame is not None for r in records), n
+    )
+    at_said_p, at_said_lo, at_said_hi = wilson_interval(
+        sum(r.placed_at_said_done for r in records), n
+    )
+    early_p, early_lo, early_hi = wilson_interval(
+        sum(r.said_done_frame is not None and not r.placed_at_said_done for r in records), n
+    )
+    clean_said_p, clean_said_lo, clean_said_hi = wilson_interval(
+        sum(r.placed_at_said_done and not r.displaced for r in records), n
+    )
 
     def summary(values: list[float]) -> dict[str, float]:
         a = np.asarray(values)
@@ -872,6 +927,8 @@ def run_policy_sweep(args: argparse.Namespace) -> dict[str, Any]:
                 "placed_at_done": 0,
                 "displaced_other": 0,
                 "frozen": 0,
+                "placed_at_said_done": 0,
+                "said_done_early": 0,
             },
         )
         tally["rollouts"] += 1
@@ -882,6 +939,8 @@ def run_policy_sweep(args: argparse.Namespace) -> dict[str, Any]:
         tally["placed_at_done"] += int(r.placed_at_done)
         tally["displaced_other"] += int(bool(r.displaced))
         tally["frozen"] += int(r.flag_off_frame is None)
+        tally["placed_at_said_done"] += int(r.placed_at_said_done)
+        tally["said_done_early"] += int(r.said_done_frame is not None and not r.placed_at_said_done)
 
     return {
         "mode": "policy_sweep",
@@ -926,6 +985,19 @@ def run_policy_sweep(args: argparse.Namespace) -> dict[str, Any]:
         # Another piece on the board moved past MAX_BYSTANDER_DRIFT: knocked, or picked instead.
         "displaced_other_rate": {"p": displaced_p, "ci95": [displaced_lo, displaced_hi]},
         "clean_placement_at_done_rate": {"p": clean_p, "ci95": [clean_lo, clean_hi]},
+        # A policy that predicts done ends its own rollout (`control.done.PredictedDone`); scored
+        # there, saying done with the piece anywhere but released on its target is a failure.
+        "said_done_rate": {"p": said_p, "ci95": [said_lo, said_hi]},
+        "placement_at_said_done_rate": {"p": at_said_p, "ci95": [at_said_lo, at_said_hi]},
+        "said_done_early_rate": {"p": early_p, "ci95": [early_lo, early_hi]},
+        "clean_placement_at_said_done_rate": {
+            "p": clean_said_p,
+            "ci95": [clean_said_lo, clean_said_hi],
+        },
+        "said_done_frame": summary(
+            [float(r.said_done_frame) for r in records if r.said_done_frame is not None]
+            or [math.nan]
+        ),
         "terminal_to_target_m": summary([r.terminal_to_target_m for r in records]),
         "joint_disp_mean_rad": summary([r.joint_disp_mean for r in records]),
         "tcp_disp_mean_m": summary([r.tcp_disp_mean for r in records]),
@@ -1160,6 +1232,14 @@ def main() -> None:
             f"placement at done {d['p']:.1%} (95% CI {d['ci95'][0]:.1%}-{d['ci95'][1]:.1%}) | "
             f"other piece displaced {report['displaced_other_rate']['p']:.1%} "
             f"over {report['rollouts']} rollouts ===",
+            flush=True,
+        )
+        said, early = report["placement_at_said_done_rate"], report["said_done_early_rate"]
+        print(
+            f"=== placement at said done {said['p']:.1%} "
+            f"(95% CI {said['ci95'][0]:.1%}-{said['ci95'][1]:.1%}) | "
+            f"said done early {early['p']:.1%} "
+            f"(95% CI {early['ci95'][0]:.1%}-{early['ci95'][1]:.1%}) ===",
             flush=True,
         )
 

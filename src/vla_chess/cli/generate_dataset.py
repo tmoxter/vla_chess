@@ -38,9 +38,11 @@ from vla_chess.control.sampling import (
     sample_start_qpos,
 )
 from vla_chess.dataset.capture import load_capture, save_capture
+from vla_chess.dataset.done_label import with_done_label
 from vla_chess.dataset.episode import (
     CandidateSelection,
     DartKnobs,
+    Episode,
     EpisodeRunner,
     git_engine_version,
     move_scene_description,
@@ -764,8 +766,34 @@ def variation_knobs(args: argparse.Namespace) -> VariationKnobs | None:
     return None if knobs == VariationKnobs() else knobs
 
 
+def label_episode(episode: Episode, *, start_flag: bool, done_label: bool) -> Episode:
+    """Append the labels a dataset is serialized with to one recorded episode.
+
+    Args:
+        episode: The recorded move.
+        start_flag: Append the move-start flag (`dataset.start_flag`) to every frame's state.
+        done_label: Append the done label (`dataset.done_label`) to every frame's action.
+
+    Returns:
+        The episode with the labels asked for; the episode itself when none is.
+
+    Raises:
+        ValueError: If the done label is asked for and the episode does not end in a hold.
+    """
+    if start_flag:
+        episode = with_start_flag(episode)
+    if done_label:
+        episode = with_done_label(episode)
+    return episode
+
+
 def serialize(
-    captures_root: Path, out: Path, repo_id: str | None = None, *, start_flag: bool = False
+    captures_root: Path,
+    out: Path,
+    repo_id: str | None = None,
+    *,
+    start_flag: bool = False,
+    done_label: bool = False,
 ) -> DatasetStats:
     """Write every capture into one LeRobot dataset, in index order.
 
@@ -778,6 +806,7 @@ def serialize(
         repo_id: LeRobot repository id stamped into the dataset; the writer's default is used
             when omitted.
         start_flag: Append the move-start flag (`dataset.start_flag`) to every frame's state.
+        done_label: Append the done label (`dataset.done_label`) to every frame's action.
 
     Returns:
         The episode and frame counts of the written dataset.
@@ -794,7 +823,7 @@ def serialize(
     writer = LeRobotWriter(staging, repo_id=repo_id or DEFAULT_REPO_ID)
     for path in captures:
         episode = load_capture(path)
-        writer.add_episode(with_start_flag(episode) if start_flag else episode)
+        writer.add_episode(label_episode(episode, start_flag=start_flag, done_label=done_label))
     stats = writer.finalize()
 
     if out.exists():
@@ -1044,6 +1073,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=int,
         default=DartKnobs.retries,
         help="noise draws tried per slot before it is logged as a miss",
+    )
+    parser.add_argument(
+        "--done-label",
+        action="store_true",
+        help="serialize every frame's action with the done label appended: 1 on the final hold "
+        "(--rest-hold), 0 before it",
     )
     parser.add_argument(
         "--start-flag",
@@ -1299,7 +1334,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not any(captures_root.glob("ep-*")):
             print(f"no episodes were kept under {captures_root}; nothing to serialize", flush=True)
             return 1
-        stats = serialize(captures_root, args.out, args.repo_id, start_flag=args.start_flag)
+        stats = serialize(
+            captures_root,
+            args.out,
+            args.repo_id,
+            start_flag=args.start_flag,
+            done_label=args.done_label,
+        )
         print(
             f"wrote {stats.num_episodes} episodes, {stats.num_frames} frames to {args.out}",
             flush=True,
@@ -1338,7 +1379,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not any(captures_root.glob("ep-*")):
         print(f"no episodes were captured under {captures_root}; nothing to serialize", flush=True)
         return 1
-    stats = serialize(captures_root, args.out, args.repo_id, start_flag=args.start_flag)
+    stats = serialize(
+        captures_root,
+        args.out,
+        args.repo_id,
+        start_flag=args.start_flag,
+        done_label=args.done_label,
+    )
     print(
         f"wrote {stats.num_episodes} episodes, {stats.num_frames} frames to {args.out}",
         flush=True,

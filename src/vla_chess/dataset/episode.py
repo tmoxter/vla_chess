@@ -21,7 +21,7 @@ from vla_chess.control.executor import (
     Executor,
 )
 from vla_chess.control.planner import ArmQpos, MoveSpec, Plan, PlanInfeasible, plan_move
-from vla_chess.control.recovery import hold_at_rest
+from vla_chess.control.recovery import hold_at_end
 from vla_chess.control.sampling import SampleKnobs, plan_candidate, sample_candidates
 from vla_chess.dataset.observe import DEFAULT_FPS, Frame, ObservationRecorder
 from vla_chess.dataset.validate import Validation, infeasible, validate
@@ -385,7 +385,7 @@ class EpisodeRunner:
             except PlanInfeasible:
                 attempts.append(infeasible(candidate))
                 continue
-            plan = hold_at_rest(plan, rest_hold)
+            plan = hold_at_end(plan, rest_hold)
             dry = executor.run(start_state(model, index, move), plan, ik_abort=TILTED_IK_ABORT)
             verdict = validate(candidate, quality, dry)
             attempts.append(verdict)

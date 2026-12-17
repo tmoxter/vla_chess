@@ -12,7 +12,7 @@ from vla_chess.control.recovery import (
     NotNearTarget,
     Situation,
     assess,
-    hold_at_rest,
+    hold_at_end,
     plan_recovery,
     recovery_candidates,
 )
@@ -220,12 +220,12 @@ def _placed_plan(run: Run) -> Plan:
     )
 
 
-def test_a_hold_at_rest_adds_a_still_leg_after_the_return(run: Run) -> None:
+def test_a_hold_adds_a_still_leg_after_the_return(run: Run) -> None:
     plan = _placed_plan(run)
-    held = hold_at_rest(plan, 1.0)
+    held = hold_at_end(plan, 1.0)
     assert held.waypoints[:-1] == plan.waypoints
     last = held.waypoints[-1]
-    assert last.phase is Phase.SURVEY_END
+    assert last.phase is Phase.HOLD
     assert last.duration == 1.0
     assert last.qpos == plan.waypoints[-1].qpos
     assert last.gripper == plan.waypoints[-1].gripper
@@ -237,7 +237,7 @@ def test_a_held_return_stays_at_rest_for_the_hold(run: Run) -> None:
         run.state(run.middle_of(Phase.RETREAT)), plan, ik_abort=TILTED_IK_ABORT
     )
     held = run.executor.run(
-        run.state(run.middle_of(Phase.RETREAT)), hold_at_rest(plan, 1.0), ik_abort=TILTED_IK_ABORT
+        run.state(run.middle_of(Phase.RETREAT)), hold_at_end(plan, 1.0), ik_abort=TILTED_IK_ABORT
     )
     assert held.abort_reason is None
     assert held.placed
@@ -249,9 +249,9 @@ def test_a_held_return_stays_at_rest_for_the_hold(run: Run) -> None:
 
 def test_no_hold_leaves_the_plan_as_it_is(run: Run) -> None:
     plan = _placed_plan(run)
-    assert hold_at_rest(plan, 0.0) is plan
+    assert hold_at_end(plan, 0.0) is plan
 
 
 def test_a_negative_hold_is_rejected(run: Run) -> None:
     with pytest.raises(ValueError):
-        hold_at_rest(_placed_plan(run), -1.0)
+        hold_at_end(_placed_plan(run), -1.0)

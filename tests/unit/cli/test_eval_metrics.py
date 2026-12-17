@@ -6,6 +6,7 @@ import pytest
 from vla_chess.cli.eval_metrics import (
     displaced_pieces,
     observed_state,
+    predicts_done,
     rollout_board,
     rollout_start,
     sweep_board,
@@ -155,6 +156,16 @@ def test_the_state_width_says_whether_the_policy_reads_the_start_flag(
 def test_a_state_width_with_no_known_layout_is_refused() -> None:
     with pytest.raises(ValueError, match="8"):
         takes_start_flag(8)
+
+
+@pytest.mark.parametrize(("width", "said"), [(6, False), (7, True)])
+def test_the_action_width_says_whether_the_policy_predicts_done(width: int, said: bool) -> None:
+    assert predicts_done(width) is said
+
+
+def test_an_action_width_with_no_known_layout_is_refused() -> None:
+    with pytest.raises(ValueError, match="8"):
+        predicts_done(8)
 
 
 STATE = np.array([0.1, -1.2, 0.3, 1.5, -1.5, 12.0])

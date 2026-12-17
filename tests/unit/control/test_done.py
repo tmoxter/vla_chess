@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from vla_chess.control.done import DoneDetector, done_frame
+from vla_chess.control.done import DoneDetector, PredictedDone, done_frame
 
 REST = np.array([0.1, -1.2, 0.3, 1.5, -1.5])
 AWAY = REST + np.array([0.0, 0.6, -0.4, 0.0, 0.0])
@@ -96,3 +96,32 @@ def test_the_rule_rejects_degenerate_settings(kwargs: dict[str, float]) -> None:
     settings = {"tolerance": 0.1, "hold_frames": 3, "grip_frames": 2, **kwargs}
     with pytest.raises(ValueError):
         DoneDetector(rest_qpos=REST, **settings)  # type: ignore[arg-type]
+
+
+def _said(values: list[float], frames: int = 3) -> list[bool]:
+    said = PredictedDone(threshold=0.5, frames=frames)
+    return [said.update(value) for value in values]
+
+
+def test_a_predicted_done_fires_once_held_above_the_threshold_long_enough() -> None:
+    assert _said([0.0, 0.9, 0.8, 0.7, 0.0]) == [False, False, False, True, True]
+
+
+def test_a_dip_below_the_threshold_restarts_the_count() -> None:
+    assert not any(_said([0.9, 0.9, 0.2, 0.9, 0.9]))
+
+
+def test_a_value_at_the_threshold_does_not_count() -> None:
+    assert not any(_said([0.5] * 5))
+
+
+def test_the_predicted_done_frame_is_the_one_it_fired_on() -> None:
+    said = PredictedDone(threshold=0.5, frames=2)
+    for value in (0.0, 0.0, 1.0, 1.0, 1.0):
+        said.update(value)
+    assert said.done_frame == 3
+
+
+def test_a_predicted_done_rule_must_hold_at_least_one_frame() -> None:
+    with pytest.raises(ValueError, match="frames"):
+        PredictedDone(threshold=0.5, frames=0)

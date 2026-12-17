@@ -8,7 +8,7 @@ import numpy as np
 
 from vla_chess.control.executor import TILTED_IK_ABORT, Executor
 from vla_chess.control.planner import MoveSpec, Phase, PlanInfeasible
-from vla_chess.control.recovery import hold_at_rest
+from vla_chess.control.recovery import hold_at_end
 from vla_chess.control.sampling import SampleKnobs, plan_candidate, sample_candidates
 from vla_chess.dataset.episode import move_scene_description
 from vla_chess.grasp.solver import VerticalGraspSolver
@@ -96,7 +96,7 @@ def score_plan_seed(source: str, target: str, seed: int, rest_hold: float) -> Pl
         )
     except PlanInfeasible:
         return PlanSeedScore.infeasible(seed)
-    plan = hold_at_rest(plan, rest_hold)
+    plan = hold_at_end(plan, rest_hold)
 
     body = index.piece_body_id[source]
     centre = np.asarray(index.board.square_to_world(target, index.board_pose))[:2]

@@ -10,6 +10,7 @@ from vla_chess.control.planner import MoveSpec, Phase
 from vla_chess.dataset.episode import Episode
 from vla_chess.dataset.observe import Frame
 from vla_chess.dataset.writer import (
+    DONE_ACTION_FEATURE_NAMES,
     FLAGGED_STATE_FEATURE_NAMES,
     STATE_FEATURE_NAMES,
     DatasetStats,
@@ -87,6 +88,17 @@ def test_a_flagged_state_is_named_with_its_flag() -> None:
     assert features["observation.state"]["names"] == list(FLAGGED_STATE_FEATURE_NAMES)
     assert FLAGGED_STATE_FEATURE_NAMES[-1] == "move_start"
     assert features["action"]["shape"] == (6,)
+
+
+def test_a_labelled_action_is_named_with_its_done_label() -> None:
+    episode, _, _ = make_episode("move the pawn from d7 to d6", n_frames=3, seed=0)
+    labelled = replace(
+        episode, frames=[replace(f, action=np.append(f.action, 0.0)) for f in episode.frames]
+    )
+    features = episode_features(labelled)
+    assert features["action"]["shape"] == (7,)
+    assert features["action"]["names"] == list(DONE_ACTION_FEATURE_NAMES)
+    assert DONE_ACTION_FEATURE_NAMES[-1] == "done"
 
 
 def test_a_state_of_any_other_width_is_rejected() -> None:

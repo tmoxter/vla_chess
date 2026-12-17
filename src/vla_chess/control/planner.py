@@ -88,6 +88,7 @@ class Phase(Enum):
     RELEASE = "release"
     RETREAT = "retreat"
     SURVEY_END = "survey_end"
+    HOLD = "hold"
 
 
 @dataclass(frozen=True)

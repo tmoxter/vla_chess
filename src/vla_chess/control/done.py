@@ -1,10 +1,12 @@
-"""When a move is done: the arm has let go of the piece and come back to rest.
+"""When a move is done: read off the arm, or said by the policy.
 
-A move has no fixed length once a policy flies it, so its end has to be read off the arm. The rule
-here needs only the arm's joint angles and whether the hand is gripping, both of which a real arm
-reports: the hand has to have held something for a while and let go of it, and the arm then has to
-stand at its rest pose, not gripping, for a run of frames. Resting before anything was gripped, as
-the arm does at the start of every move, does not count.
+A move has no fixed length once a policy flies it, so its end has to be found. `DoneDetector`
+reads it off the arm, from only the joint angles and whether the hand is gripping, both of which
+a real arm reports: the hand has to have held something for a while and let go of it, and the arm
+then has to stand at its rest pose, not gripping, for a run of frames. Resting before anything
+was gripped, as the arm does at the start of every move, does not count. `PredictedDone` takes
+the policy's word for it instead, from the done entry the policy predicts with its action; it
+needs no rest pose, so it also ends moves that finish somewhere else.
 """
 
 from __future__ import annotations
@@ -28,6 +30,14 @@ DONE_HOLD_FRAMES: Final = 15
 
 # Consecutive gripping frames that arm the rule; a brush of the jaws against the piece is shorter.
 DONE_GRIP_FRAMES: Final = 5
+
+# A policy's done prediction above this counts as saying the move is done; the label it learns is
+# 0 or 1.
+PREDICTED_DONE_THRESHOLD: Final = 0.5
+
+# Consecutive frames the prediction has to stay above the threshold: half a second at the
+# dataset's 10 fps, a third of the hold the label marks in a demonstration.
+PREDICTED_DONE_FRAMES: Final = 5
 
 
 class DoneDetector:
@@ -106,6 +116,58 @@ class DoneDetector:
         else:
             self._resting_run = 0
         if self._resting_run >= self._hold_frames:
+            self._done_frame = frame
+            return True
+        return False
+
+
+class PredictedDone:
+    """Reads, one frame at a time, whether a policy says its move is done.
+
+    The policy's own done prediction has to stay above a threshold for a run of frames, so a
+    single stray value does not end the move. Once it has fired it stays fired.
+    """
+
+    def __init__(
+        self, threshold: float = PREDICTED_DONE_THRESHOLD, frames: int = PREDICTED_DONE_FRAMES
+    ) -> None:
+        """Fix the rule's threshold and length.
+
+        Args:
+            threshold: Prediction a frame has to exceed to count towards done.
+            frames: Consecutive counting frames that make the move done.
+
+        Raises:
+            ValueError: If the frame count is below one.
+        """
+        if frames < 1:
+            raise ValueError(f"frames must be at least 1, got {frames}")
+        self._threshold = threshold
+        self._frames = frames
+        self._frame = 0
+        self._run = 0
+        self._done_frame: int | None = None
+
+    @property
+    def done_frame(self) -> int | None:
+        """Index of the frame the policy said done on, or None while it has not."""
+        return self._done_frame
+
+    def update(self, prediction: float) -> bool:
+        """Take in one frame's done prediction and report whether the move is done.
+
+        Args:
+            prediction: The done entry of the action the policy sent at this frame.
+
+        Returns:
+            True from the frame the rule fired on.
+        """
+        frame = self._frame
+        self._frame += 1
+        if self._done_frame is not None:
+            return True
+        self._run = self._run + 1 if prediction > self._threshold else 0
+        if self._run >= self._frames:
             self._done_frame = frame
             return True
         return False

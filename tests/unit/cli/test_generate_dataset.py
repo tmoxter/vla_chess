@@ -5,13 +5,15 @@ import numpy as np
 import pytest
 
 from vla_chess.cli import generate_dataset
-from vla_chess.control.planner import MoveSpec
+from vla_chess.control.executor import ExecutionDiagnostics, ExecutionResult
+from vla_chess.control.planner import MoveSpec, Phase
 from vla_chess.control.sampling import LookKnobs, SampleKnobs, StartKnobs
-from vla_chess.dataset.episode import EpisodeRunner, FunnelOutcome
+from vla_chess.dataset.episode import Episode, EpisodeRunner, FunnelOutcome
+from vla_chess.dataset.observe import Frame
 from vla_chess.grasp.look import LookInfeasible
 from vla_chess.grasp.solver import GRASP_HEIGHT
 from vla_chess.sim.positions import NeighbourKnobs, pawns_position, random_board
-from vla_chess.sim.scene import DEFAULT_APPEARANCE, DEFAULT_BOARD_POSE, Appearance
+from vla_chess.sim.scene import DEFAULT_APPEARANCE, DEFAULT_BOARD_POSE, Appearance, PieceType
 from vla_chess.sim.variation import VariationKnobs, sample_variation
 
 VARIATION = VariationKnobs(square_pitch=0.05, piece_scale=0.07, shade=0.10, tint=0.03)
@@ -667,3 +669,38 @@ def test_a_slot_whose_move_cannot_be_looked_at_is_logged_as_a_miss(
 def test_the_cli_looks_at_every_move_when_asked() -> None:
     args = generate_dataset.parse_args(["--funnel", "--look"])
     assert args.look
+
+
+def _held_episode() -> Episode:
+    states = np.zeros((1, 6))
+    execution = ExecutionResult(
+        states=states,
+        actions=states.copy(),
+        phases=(Phase.HOLD,),
+        phase_boundaries={Phase.HOLD: (0, 0)},
+        grasped=True,
+        placed=True,
+        final_square="d6",
+        abort_reason=None,
+        diagnostics=ExecutionDiagnostics(0.0, 0.0, 1, 1, 0.0),
+    )
+    frames = [
+        Frame({}, np.zeros(6), np.full(6, 0.3), i / 30.0, i, i, phase)
+        for i, phase in enumerate((Phase.SURVEY_START, Phase.APPROACH, Phase.HOLD))
+    ]
+    move = MoveSpec(source="d7", target="d6", piece_type=PieceType.PAWN)
+    return Episode(move, "move the pawn from d7 to d6", frames, execution, "test", fps=30.0)
+
+
+def test_serialized_episodes_carry_only_the_labels_asked_for() -> None:
+    episode = _held_episode()
+    plain = generate_dataset.label_episode(episode, start_flag=False, done_label=False)
+    assert plain is episode
+    both = generate_dataset.label_episode(episode, start_flag=True, done_label=True)
+    assert [f.state.shape for f in both.frames] == [(7,)] * 3
+    assert [float(f.action[-1]) for f in both.frames] == [0.0, 0.0, 1.0]
+
+
+def test_the_cli_serializes_the_done_label_when_asked() -> None:
+    assert generate_dataset.parse_args(["--funnel", "--done-label"]).done_label
+    assert not generate_dataset.parse_args(["--funnel"]).done_label

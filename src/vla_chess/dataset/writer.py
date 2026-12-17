@@ -12,7 +12,11 @@ import numpy as np
 from lerobot.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata
 
 from vla_chess.dataset.episode import Episode
-from vla_chess.dataset.observe import FLAGGED_STATE_FEATURE_NAMES, STATE_FEATURE_NAMES
+from vla_chess.dataset.observe import (
+    DONE_ACTION_FEATURE_NAMES,
+    FLAGGED_STATE_FEATURE_NAMES,
+    STATE_FEATURE_NAMES,
+)
 
 DEFAULT_REPO_ID: Final = "vla_chess/chess_pick_place"
 DEFAULT_ROBOT_TYPE: Final = "so101"
@@ -36,7 +40,8 @@ def episode_features(ep: Episode) -> dict[str, dict[str, Any]]:
 
     Every camera the frames carry becomes a video feature under `observation.images.<name>`,
     sized to the images actually captured; the proprioceptive state and the action become
-    float32 vectors named by their joints, the state's move-start flag last when it carries one.
+    float32 vectors named by their joints, the state's move-start flag and the action's done
+    label last when they carry one.
 
     Args:
         ep: The episode to read the schema off; its frames set the image resolution and the
@@ -62,7 +67,7 @@ def episode_features(ep: Episode) -> dict[str, dict[str, Any]]:
         }
     for key, vector, allowed in (
         ("observation.state", frame.state, (STATE_FEATURE_NAMES, FLAGGED_STATE_FEATURE_NAMES)),
-        ("action", frame.action, (STATE_FEATURE_NAMES,)),
+        ("action", frame.action, (STATE_FEATURE_NAMES, DONE_ACTION_FEATURE_NAMES)),
     ):
         width = int(vector.shape[0])
         names = next((n for n in allowed if len(n) == width), None)

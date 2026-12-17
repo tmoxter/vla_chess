@@ -171,6 +171,7 @@ PROGRESS_GATES: Final[dict[Phase, ProgressGate]] = {
     Phase.RELEASE: ProgressGate(lateral=0.0025, vertical=0.006),
     Phase.RETREAT: ProgressGate(lateral=0.030, vertical=0.030),
     Phase.SURVEY_END: ProgressGate(lateral=0.030, vertical=0.030),
+    Phase.HOLD: ProgressGate(lateral=0.030, vertical=0.030),
 }
 
 # How long a gated leg may spend holding its command, on top of its own duration, before the run
@@ -200,6 +201,7 @@ DART_PHASE_GAINS: Final[dict[Phase, tuple[float, float]]] = {
     Phase.RELEASE: (0.15, 0.15),
     Phase.RETREAT: (0.1, 0.1),
     Phase.SURVEY_END: (0.1, 1.0),
+    Phase.HOLD: (1.0, 1.0),
 }
 
 

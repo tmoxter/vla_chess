@@ -314,11 +314,12 @@ def plan_recovery(
     return _replace_waypoints(base, (*lead, *resume))
 
 
-def hold_at_rest(plan: Plan, seconds: float) -> Plan:
+def hold_at_end(plan: Plan, seconds: float) -> Plan:
     """Extend a plan with the arm holding still where its last leg ends.
 
     The hold is one more leg to the last leg's target, jaw command unchanged, so the arm arrives
-    and then stays put; a plan flown from rest ends back at rest and stays there.
+    and then stays put where the move ends: at rest, or at its end look. It carries its own
+    phase, `Phase.HOLD`, which marks the move as finished.
 
     Args:
         plan: The plan to extend.
@@ -336,7 +337,7 @@ def hold_at_rest(plan: Plan, seconds: float) -> Plan:
         return plan
     last = plan.waypoints[-1]
     hold = Waypoint(
-        last.phase,
+        Phase.HOLD,
         seconds,
         last.gripper,
         position=last.position,
