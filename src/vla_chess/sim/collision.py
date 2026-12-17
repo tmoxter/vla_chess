@@ -175,7 +175,12 @@ def piece_clearance(
         Distance in metres from the nearest vertex to the piece's surface, negative when the
         drawn meshes interfere. Infinity when no body carries a visual mesh.
     """
-    piece_geoms = [g for g in range(model.ngeom) if int(model.geom_bodyid[g]) == piece_body]
+    # The piece is measured as the primitives it collides as, not as its drawn mesh.
+    piece_geoms = [
+        g
+        for g in range(model.ngeom)
+        if int(model.geom_bodyid[g]) == piece_body and int(model.geom_group[g]) != VISUAL_GROUP
+    ]
     clearance = np.inf
     for geom in range(model.ngeom):
         if int(model.geom_bodyid[geom]) not in bodies:

@@ -63,7 +63,8 @@ actions between these interfaces.
 ```
 src/vla_chess/
   paths.py     asset root; every asset path resolves from here, never from a module's __file__
-  sim/         the world: scene assembly, board/square geometry, contacts, starting positions
+  sim/         the world: scene assembly and its per-episode variation, board/square geometry,
+               piece meshes, contacts, starting positions
   grasp/       the IK — tilted grasp solving and the solved reference set
   control/     planner (move -> waypoints) and executor (waypoints -> simulated motion)
   sensor/      what the policy sees: offscreen rendering

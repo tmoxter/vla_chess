@@ -8,7 +8,12 @@ from vla_chess.cli import generate_dataset
 from vla_chess.control.planner import MoveSpec
 from vla_chess.control.sampling import SampleKnobs, StartKnobs
 from vla_chess.dataset.episode import EpisodeRunner, FunnelOutcome
+from vla_chess.grasp.solver import GRASP_HEIGHT
 from vla_chess.sim.positions import NeighbourKnobs, pawns_position, random_board
+from vla_chess.sim.scene import DEFAULT_APPEARANCE, DEFAULT_BOARD_POSE, Appearance
+from vla_chess.sim.variation import VariationKnobs, sample_variation
+
+VARIATION = VariationKnobs(square_pitch=0.05, piece_scale=0.07, shade=0.10, tint=0.03)
 
 
 @dataclass(frozen=True)
@@ -22,6 +27,11 @@ class _FunnelCall:
     offsets: tuple[tuple[float, float], ...]
     pieces: tuple[tuple[str, str, str], ...]
     start_qpos: tuple[float, ...] | None
+    square_pitch: float
+    board_xy: tuple[float, float]
+    piece_scale: float
+    grasp_height: float
+    appearance: Appearance
 
 
 def _record_funnel_calls(monkeypatch: pytest.MonkeyPatch) -> list[_FunnelCall]:
@@ -48,6 +58,11 @@ def _record_funnel_calls(monkeypatch: pytest.MonkeyPatch) -> list[_FunnelCall]:
                 offsets=tuple(p.offset for p in self._pieces),
                 pieces=tuple((p.square, p.piece_type.value, p.color.value) for p in self._pieces),
                 start_qpos=move.start_qpos,
+                square_pitch=self._board_pose.square_pitch,
+                board_xy=(self._board_pose.x, self._board_pose.y),
+                piece_scale=move.piece_scale,
+                grasp_height=move.grasp_height,
+                appearance=self._appearance,
             )
         )
         return FunnelOutcome(episode=None, attempts=())
@@ -265,6 +280,9 @@ def test_every_slot_holds_at_rest_for_the_hold_given(
         ["--funnel", "--start-rest-fraction", "0.3"],
         ["--funnel", "--start-spread", "-0.1"],
         ["--funnel", "--start-spread", "0.2", "--start-rest-fraction", "1.5"],
+        ["--shade-jitter", "0.1"],
+        ["--funnel", "--piece-scale-jitter", "-0.1"],
+        ["--funnel", "--square-pitch-jitter", "0.6"],
     ],
 )
 def test_the_cli_refuses_options_it_would_otherwise_ignore(
@@ -457,3 +475,96 @@ def test_the_cli_reads_the_start_knobs() -> None:
     )
     assert args.start_spread == 0.2
     assert args.start_rest_fraction == 0.3
+
+
+def test_every_slot_builds_the_nominal_scene_by_default(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen = _record_funnel_calls(monkeypatch)
+    manifest = generate_dataset.generate_funnel(
+        [("d7", "d6")], 2, SampleKnobs(attempts=1), tmp_path, 0, 30.0
+    )
+    for call in seen:
+        assert call.square_pitch == DEFAULT_BOARD_POSE.square_pitch
+        assert call.piece_scale == 1.0
+        assert call.grasp_height == GRASP_HEIGHT
+        assert call.appearance == DEFAULT_APPEARANCE
+    assert manifest["variation"] is None
+    assert manifest["variations"] == {}
+
+
+def test_each_slot_draws_its_own_scene_variation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen = _record_funnel_calls(monkeypatch)
+    manifest = generate_dataset.generate_funnel(
+        [("d7", "d6"), ("e7", "e6")],
+        2,
+        SampleKnobs(attempts=1),
+        tmp_path,
+        5,
+        30.0,
+        variation=VARIATION,
+    )
+    for index, call in enumerate(seen):
+        drawn = sample_variation(
+            VARIATION,
+            np.random.default_rng([5, index, generate_dataset.VARIATION_STREAM]),
+        )
+        assert call.square_pitch == drawn.square_pitch
+        assert call.piece_scale == drawn.piece_scale
+        assert call.grasp_height == pytest.approx(drawn.piece_scale * GRASP_HEIGHT)
+        assert call.appearance == drawn.appearance
+        recorded = manifest["variations"][str(index)]
+        assert recorded["square_pitch"] == drawn.square_pitch
+        assert recorded["piece_scale"] == drawn.piece_scale
+        assert recorded["appearance"]["light_square_rgba"] == list(
+            drawn.appearance.light_square_rgba
+        )
+    assert len({call.piece_scale for call in seen}) == len(seen)
+    assert manifest["variation"] == {
+        "square_pitch": 0.05,
+        "piece_scale": 0.07,
+        "shade": 0.10,
+        "tint": 0.03,
+    }
+
+
+def test_a_varied_board_keeps_its_jittered_placement(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen = _record_funnel_calls(monkeypatch)
+    generate_dataset.generate_funnel(
+        [("d7", "d6")],
+        1,
+        SampleKnobs(attempts=1),
+        tmp_path,
+        0,
+        30.0,
+        board_xy_jitter=0.02,
+        variation=VARIATION,
+    )
+    jittered = generate_dataset.sample_board_pose(np.random.default_rng([0, 0]), xy_jitter=0.02)
+    assert seen[0].board_xy == (jittered.x, jittered.y)
+    assert seen[0].square_pitch != DEFAULT_BOARD_POSE.square_pitch
+
+
+def test_the_cli_draws_the_scene_variation_it_is_given() -> None:
+    args = generate_dataset.parse_args(
+        [
+            "--funnel",
+            "--square-pitch-jitter",
+            "0.05",
+            "--piece-scale-jitter",
+            "0.07",
+            "--shade-jitter",
+            "0.1",
+            "--tint-jitter",
+            "0.03",
+        ]
+    )
+    assert generate_dataset.variation_knobs(args) == VARIATION
+
+
+def test_the_cli_varies_nothing_by_default() -> None:
+    assert generate_dataset.variation_knobs(generate_dataset.parse_args(["--funnel"])) is None

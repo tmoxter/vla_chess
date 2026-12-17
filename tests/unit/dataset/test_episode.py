@@ -1,4 +1,5 @@
 import subprocess
+from dataclasses import replace
 from typing import Any
 
 import numpy as np
@@ -20,6 +21,7 @@ from vla_chess.grasp.solver import GRASP_HEIGHT
 from vla_chess.sim.positions import starting_position
 from vla_chess.sim.scene import (
     BIRDS_EYE_ARM_QPOS,
+    DEFAULT_APPEARANCE,
     DEFAULT_BOARD_POSE,
     PieceType,
     grip_radius,
@@ -56,6 +58,31 @@ def test_scene_description_sizes_the_pinch_site_for_the_moved_pawn() -> None:
     assert description.board_pose == DEFAULT_BOARD_POSE
     assert description.arm_qpos == BIRDS_EYE_ARM_QPOS
     assert description.pieces == starting_position()
+
+
+def test_scene_description_builds_the_piece_set_at_the_moves_scale() -> None:
+    spec = MoveSpec(
+        source="d7",
+        target="d6",
+        piece_type=PieceType.PAWN,
+        grasp_height=0.93 * GRASP_HEIGHT,
+        piece_scale=0.93,
+    )
+    description = move_scene_description(
+        spec, starting_position(), DEFAULT_BOARD_POSE, BIRDS_EYE_ARM_QPOS
+    )
+    expected = pinch_offset_for(grip_radius(PieceType.PAWN, 0.93 * GRASP_HEIGHT, 0.93))
+    assert description.piece_scale == 0.93
+    assert description.pinch_offset == pytest.approx(expected)
+    assert description.appearance == DEFAULT_APPEARANCE
+
+
+def test_scene_description_shades_the_scene_as_asked() -> None:
+    shades = replace(DEFAULT_APPEARANCE, light_square_rgba=(0.8, 0.8, 0.7, 1.0))
+    description = move_scene_description(
+        pawn_move(), starting_position(), DEFAULT_BOARD_POSE, BIRDS_EYE_ARM_QPOS, shades
+    )
+    assert description.appearance == shades
 
 
 def test_scene_description_rejects_an_empty_source_square() -> None:

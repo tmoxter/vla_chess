@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from functools import lru_cache
 from itertools import pairwise
@@ -13,6 +13,7 @@ import numpy as np
 import numpy.typing as npt
 
 from vla_chess import paths
+from vla_chess.sim.meshing import Mesh, extrude, lathe
 
 ASSETS_DIR: Final = paths.ASSETS_DIR
 SO101_XML_PATH: Final = ASSETS_DIR / "so101" / "so101_new_calib.xml"
@@ -35,6 +36,11 @@ TABLE_HALF_EXTENT_X: Final = 0.35
 TABLE_HALF_EXTENT_Y: Final = 0.35
 TABLE_CENTER_X: Final = 0.2
 TABLE_RGBA: Final = (0.55, 0.42, 0.30, 1.0)
+# The physical arm is printed in white, and the wrist camera sees its jaws in every frame, so the
+# printed parts are drawn in that colour rather than the vendored asset's yellow. The servos, whose
+# materials share SERVO_MATERIAL_PREFIX, keep their own black.
+PRINTED_PART_RGBA: Final = (0.92, 0.92, 0.90, 1.0)
+SERVO_MATERIAL_PREFIX: Final = "sts3215"
 
 BOARD_BASE_HALF_THICKNESS: Final = 0.008
 SQUARE_HALF_THICKNESS: Final = 0.004
@@ -353,6 +359,57 @@ PIECE_COLOR_RGBA: Final = {
     PieceColor.WHITE: (0.90, 0.88, 0.82, 1.0),
     PieceColor.BLACK: (0.12, 0.11, 0.10, 1.0),
 }
+
+Rgba = tuple[float, float, float, float]
+
+
+@dataclass(frozen=True)
+class Appearance:
+    """The shades a scene draws its board and pieces in, as RGBA in [0, 1].
+
+    Attributes:
+        light_square_rgba: The light squares.
+        dark_square_rgba: The dark squares.
+        board_base_rgba: The slab the squares sit on, visible in the border and the gaps.
+        white_piece_rgba: Every white piece.
+        black_piece_rgba: Every black piece.
+    """
+
+    light_square_rgba: Rgba
+    dark_square_rgba: Rgba
+    board_base_rgba: Rgba
+    white_piece_rgba: Rgba
+    black_piece_rgba: Rgba
+
+    def __post_init__(self) -> None:
+        """Reject a shade that is not an opaque colour.
+
+        Raises:
+            ValueError: If a channel lies outside [0, 1] or a shade is not fully opaque.
+        """
+        for name in (
+            "light_square_rgba",
+            "dark_square_rgba",
+            "board_base_rgba",
+            "white_piece_rgba",
+            "black_piece_rgba",
+        ):
+            rgba = getattr(self, name)
+            if not all(0.0 <= value <= 1.0 for value in rgba) or rgba[3] != 1.0:
+                raise ValueError(f"{name} must be an opaque RGBA in [0, 1], got {rgba}")
+
+    def piece_rgba(self, color: PieceColor) -> Rgba:
+        """Look up the shade of one side's pieces."""
+        return self.white_piece_rgba if color is PieceColor.WHITE else self.black_piece_rgba
+
+
+DEFAULT_APPEARANCE: Final = Appearance(
+    light_square_rgba=LIGHT_SQUARE_RGBA,
+    dark_square_rgba=DARK_SQUARE_RGBA,
+    board_base_rgba=BOARD_BASE_RGBA,
+    white_piece_rgba=PIECE_COLOR_RGBA[PieceColor.WHITE],
+    black_piece_rgba=PIECE_COLOR_RGBA[PieceColor.BLACK],
+)
 
 
 @dataclass(frozen=True)
@@ -703,7 +760,7 @@ def _radius_at(geom: _PieceGeom, height: float) -> float:
     return half if abs(height - geom.pos[2]) <= geom.size[2] else 0.0
 
 
-def grip_radius(piece_type: PieceType, tcp_height: float) -> float:
+def grip_radius(piece_type: PieceType, tcp_height: float, scale: float = 1.0) -> float:
     """Measure the widest radius a piece presents where the fingers are.
 
     The hand has to clear the widest thing between the fingers, not only the part the TCP
@@ -714,6 +771,7 @@ def grip_radius(piece_type: PieceType, tcp_height: float) -> float:
         piece_type: Piece to measure.
         tcp_height: Height in metres above the piece's base the TCP sits at. The fingers
             span `FINGER_BAND` around it, and only that band is measured.
+        scale: Size of the piece set relative to `PIECE_GEOMS`; see `piece_geoms`.
 
     Returns:
         Radius in metres the jaws would first bear on.
@@ -725,7 +783,7 @@ def grip_radius(piece_type: PieceType, tcp_height: float) -> float:
     # Every shape here is widest at its own centre height and narrows away from it, so the
     # widest point inside the band is the centre clamped into it — exactly, without sampling.
     radius = max(
-        _radius_at(geom, min(max(geom.pos[2], lo), hi)) for geom in PIECE_GEOMS[piece_type]
+        _radius_at(geom, min(max(geom.pos[2], lo), hi)) for geom in piece_geoms(piece_type, scale)
     )
     if radius <= 0.0:
         raise ValueError(
@@ -875,20 +933,29 @@ def denormalize_gripper(value: float, joint_range: tuple[float, float]) -> float
 
 @dataclass(frozen=True)
 class SceneDescription:
-    """Everything needed to assemble one MuJoCo scene: board placement and piece layout."""
+    """Everything needed to assemble one MuJoCo scene: board placement and piece layout.
+
+    The board's size is its pose's square pitch; `piece_scale` sizes the piece set and
+    `appearance` shades the board and pieces.
+    """
 
     board_pose: BoardPose = DEFAULT_BOARD_POSE
     pieces: tuple[PiecePlacement, ...] = ()
     wrist_camera_mount: WristCameraMount = DEFAULT_WRIST_CAMERA_MOUNT
     arm_qpos: tuple[float, float, float, float, float] = RESTING_ARM_QPOS
     pinch_offset: float = DEFAULT_PINCH_OFFSET
+    piece_scale: float = 1.0
+    appearance: Appearance = DEFAULT_APPEARANCE
 
     def __post_init__(self) -> None:
-        """Reject a layout that stands two pieces in the same place.
+        """Reject a layout that stands two pieces in the same place, or a sizeless piece set.
 
         Raises:
-            ValueError: If any square carries more than one piece.
+            ValueError: If any square carries more than one piece, or `piece_scale` is not
+                positive.
         """
+        if self.piece_scale <= 0.0:
+            raise ValueError(f"piece_scale must be positive, got {self.piece_scale}")
         squares = [p.square for p in self.pieces]
         duplicates = sorted({s for s in squares if squares.count(s) > 1})
         if duplicates:
@@ -931,11 +998,13 @@ class _PieceGeom:
     quat: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 0.0)
 
 
-# All pieces share a squat cylindrical foot for a stable, flat-bottomed base, then a
-# type-specific stack of convex primitives on top. Heights and masses follow Staunton-set
-# proportions scaled to DEFAULT_SQUARE_PITCH, not any single real chess set.
+# Every piece stands on a squat cylindrical foot for a stable, flat-bottomed base. Pieces are
+# drawn as turned meshes (`PIECE_PROFILES`) and collide as the coarser primitive stacks below,
+# which bound those meshes within a millimetre or two. Heights and masses follow Staunton-set
+# proportions scaled to DEFAULT_SQUARE_PITCH.
 PIECE_FOOT_RADIUS: Final = 0.013
 _FOOT: Final = _PieceGeom("cylinder", (PIECE_FOOT_RADIUS, 0.006, 0.0), (0.0, 0.0, 0.006), 0.006)
+_LOW_FOOT: Final = _PieceGeom("cylinder", (PIECE_FOOT_RADIUS, 0.004, 0.0), (0.0, 0.0, 0.004), 0.006)
 
 PIECE_GEOMS: Final[dict[PieceType, tuple[_PieceGeom, ...]]] = {
     PieceType.PAWN: (
@@ -944,41 +1013,122 @@ PIECE_GEOMS: Final[dict[PieceType, tuple[_PieceGeom, ...]]] = {
         _PieceGeom("sphere", (0.010, 0.0, 0.0), (0.0, 0.0, 0.042), 0.003),
     ),
     PieceType.ROOK: (
-        _FOOT,
-        _PieceGeom("cylinder", (0.011, 0.012, 0.0), (0.0, 0.0, 0.024), 0.010),
-        _PieceGeom("cylinder", (0.0125, 0.004, 0.0), (0.0, 0.0, 0.040), 0.004),
+        _LOW_FOOT,
+        _PieceGeom("cylinder", (0.0095, 0.012, 0.0), (0.0, 0.0, 0.020), 0.010),
+        _PieceGeom("cylinder", (0.0115, 0.0055, 0.0), (0.0, 0.0, 0.0375), 0.004),
     ),
+    # The knight's boxes face +x, like `KNIGHT_HEAD_OUTLINE`; a scene turns them with the head.
     PieceType.KNIGHT: (
-        _FOOT,
-        _PieceGeom("cylinder", (0.010, 0.012, 0.0), (0.0, 0.0, 0.024), 0.009),
-        _PieceGeom(
-            "box",
-            (0.007, 0.014, 0.012),
-            (0.0, 0.006, 0.048),
-            0.005,
-            (0.9659, -0.2588, 0.0, 0.0),
-        ),
+        _PieceGeom("cylinder", (PIECE_FOOT_RADIUS, 0.0045, 0.0), (0.0, 0.0, 0.0045), 0.006),
+        _PieceGeom("cylinder", (0.0095, 0.002, 0.0), (0.0, 0.0, 0.011), 0.003),
+        _PieceGeom("box", (0.0065, 0.005, 0.016), (-0.0035, 0.0, 0.029), 0.004),
+        _PieceGeom("box", (0.006, 0.005, 0.0065), (0.009, 0.0, 0.0345), 0.002),
+        _PieceGeom("box", (0.006, 0.005, 0.005), (-0.001, 0.0, 0.050), 0.001),
     ),
     PieceType.BISHOP: (
-        _FOOT,
-        _PieceGeom("cylinder", (0.010, 0.014, 0.0), (0.0, 0.0, 0.026), 0.011),
-        _PieceGeom("capsule", (0.006, 0.010, 0.0), (0.0, 0.0, 0.050), 0.003),
-        _PieceGeom("sphere", (0.005, 0.0, 0.0), (0.0, 0.0, 0.065), 0.001),
+        _LOW_FOOT,
+        _PieceGeom("cylinder", (0.0065, 0.0135, 0.0), (0.0, 0.0, 0.0215), 0.004),
+        _PieceGeom("cylinder", (0.0085, 0.001, 0.0), (0.0, 0.0, 0.033), 0.001),
+        _PieceGeom("sphere", (0.0084, 0.0, 0.0), (0.0, 0.0, 0.0445), 0.002),
+        _PieceGeom("sphere", (0.003, 0.0, 0.0), (0.0, 0.0, 0.060), 0.0005),
     ),
     PieceType.QUEEN: (
-        _FOOT,
-        _PieceGeom("cylinder", (0.012, 0.018, 0.0), (0.0, 0.0, 0.030), 0.016),
-        _PieceGeom("cylinder", (0.008, 0.008, 0.0), (0.0, 0.0, 0.056), 0.004),
-        _PieceGeom("sphere", (0.011, 0.0, 0.0), (0.0, 0.0, 0.075), 0.005),
+        _LOW_FOOT,
+        _PieceGeom("cylinder", (0.0068, 0.019, 0.0), (0.0, 0.0, 0.027), 0.008),
+        _PieceGeom("cylinder", (0.009, 0.0015, 0.0), (0.0, 0.0, 0.0475), 0.001),
+        _PieceGeom("cylinder", (0.0095, 0.0055, 0.0), (0.0, 0.0, 0.0585), 0.003),
+        _PieceGeom("sphere", (0.004, 0.0, 0.0), (0.0, 0.0, 0.0695), 0.001),
     ),
     PieceType.KING: (
-        _FOOT,
-        _PieceGeom("cylinder", (0.012, 0.020, 0.0), (0.0, 0.0, 0.032), 0.018),
-        _PieceGeom("cylinder", (0.008, 0.010, 0.0), (0.0, 0.0, 0.062), 0.005),
-        _PieceGeom("box", (0.003, 0.003, 0.010), (0.0, 0.0, 0.082), 0.001),
-        _PieceGeom("box", (0.008, 0.003, 0.003), (0.0, 0.0, 0.089), 0.001),
+        _LOW_FOOT,
+        _PieceGeom("cylinder", (0.007, 0.0205, 0.0), (0.0, 0.0, 0.0285), 0.009),
+        _PieceGeom("cylinder", (0.0095, 0.0015, 0.0), (0.0, 0.0, 0.0515), 0.001),
+        _PieceGeom("cylinder", (0.0095, 0.006, 0.0), (0.0, 0.0, 0.0615), 0.003),
+        _PieceGeom("box", (0.0016, 0.0016, 0.0065), (0.0, 0.0, 0.0765), 0.0005),
+        _PieceGeom("box", (0.0048, 0.0016, 0.0016), (0.0, 0.0, 0.0785), 0.0005),
     ),
 }
+
+
+def _ball(radius: float, centre: float, from_deg: float) -> tuple[tuple[float, float], ...]:
+    """Outline a ball of `radius` on the axis at height `centre`, from a latitude to its top."""
+    angles = np.radians(np.linspace(from_deg, 90.0, 12))
+    return tuple((radius * float(np.cos(a)), centre + radius * float(np.sin(a))) for a in angles)
+
+
+# Outlines of the drawn pieces, in millimetres of the nominal set: a 50 mm square, the king
+# 83 mm tall to the top of its cross. A scene scales them to metres and to its set's size.
+# Each turned piece's outline runs as (radius, height) pairs from the centre of its base, up
+# its side and back to the axis at its top. Proportions follow the Staunton pattern.
+# fmt: off
+PIECE_PROFILES: Final[dict[PieceType, tuple[tuple[float, float], ...]]] = {
+    # The pawn is the piece the hand grips, so its outline stays inside the primitives it
+    # collides as, and its head is the same 10 mm ball the jaws close on.
+    PieceType.PAWN: (
+        (0.0, 0.0), (13.0, 0.0), (13.0, 2.5), (12.0, 3.5), (12.0, 5.0), (10.5, 6.5),
+        (9.0, 8.0), (8.0, 9.5), (7.2, 12.0), (6.2, 20.0), (5.6, 26.5), (5.8, 28.5),
+        (8.5, 30.0), (8.8, 31.0), (8.3, 31.8), (4.4, 32.0),
+        *_ball(10.0, 42.0, -64.0)[:-1], (0.0, 52.0),
+    ),
+    PieceType.ROOK: (
+        (0.0, 0.0), (13.5, 0.0), (13.5, 2.5), (12.5, 3.5), (12.5, 5.0), (11.0, 6.5),
+        (10.0, 8.0), (9.0, 9.5), (8.5, 12.0), (8.2, 30.0), (9.0, 32.0), (10.5, 33.5),
+        (10.5, 35.0), (11.5, 36.0), (11.5, 43.0), (9.0, 43.0), (9.0, 40.0), (0.0, 40.0),
+    ),
+    PieceType.KNIGHT: (
+        (0.0, 0.0), (13.5, 0.0), (13.5, 2.5), (12.5, 3.5), (12.5, 5.0), (11.0, 6.5),
+        (10.5, 8.0), (10.0, 9.0), (9.5, 12.0), (8.0, 13.0), (0.0, 13.0),
+    ),
+    PieceType.BISHOP: (
+        (0.0, 0.0), (13.0, 0.0), (13.0, 2.5), (12.0, 3.5), (12.0, 5.0), (10.5, 6.5),
+        (9.5, 8.0), (8.0, 9.5), (7.0, 12.0), (5.8, 20.0), (5.0, 29.0), (5.0, 31.0),
+        (8.0, 32.0), (8.5, 33.0), (8.0, 34.0), (5.5, 35.0), (5.2, 36.5), (6.8, 38.5),
+        (8.0, 41.0), (8.4, 44.0), (8.0, 48.0), (6.7, 52.0), (4.6, 55.0), (2.4, 57.0),
+        (1.6, 57.5), (2.4, 58.2), (3.0, 59.5), (3.0, 61.0), (2.2, 62.3), (0.0, 63.0),
+    ),
+    PieceType.QUEEN: (
+        (0.0, 0.0), (13.5, 0.0), (13.5, 2.5), (12.5, 3.5), (12.5, 5.5), (11.0, 7.0),
+        (10.0, 8.5), (8.5, 10.0), (7.3, 14.0), (6.0, 26.0), (5.2, 40.0), (5.2, 45.0),
+        (8.5, 46.5), (9.0, 47.5), (8.5, 48.5), (5.6, 49.5), (5.2, 51.0), (6.0, 54.0),
+        (7.8, 58.0), (9.6, 62.0), (10.2, 63.5), (9.8, 64.5), (7.0, 65.0), (4.0, 65.5),
+        (3.0, 66.5), (3.6, 67.5), (4.0, 69.5), (3.6, 71.5), (2.2, 73.0), (0.0, 73.5),
+    ),
+    PieceType.KING: (
+        (0.0, 0.0), (13.5, 0.0), (13.5, 2.5), (12.5, 3.5), (12.5, 5.5), (11.2, 7.0),
+        (10.2, 8.5), (8.8, 10.0), (7.6, 14.0), (6.3, 28.0), (5.5, 44.0), (5.5, 49.0),
+        (9.0, 50.5), (9.5, 51.5), (9.0, 52.5), (6.0, 53.5), (5.5, 55.0), (6.5, 58.0),
+        (8.5, 62.0), (10.0, 65.0), (10.0, 66.5), (8.5, 67.5), (6.0, 69.0), (3.0, 70.0),
+        (0.0, 70.3),
+    ),
+}
+# fmt: on
+
+# The knight's head and neck seen from its side, as (forward, height) pairs, counter-clockwise.
+# It faces +forward and stands on the turned base, whose top is at 13 mm.
+KNIGHT_HEAD_OUTLINE: Final[tuple[tuple[float, float], ...]] = (
+    (7.5, 12.0),
+    (5.5, 18.0),
+    (4.0, 24.0),
+    (5.0, 28.0),
+    (9.0, 30.5),
+    (13.5, 31.5),
+    (15.0, 34.0),
+    (14.5, 37.5),
+    (12.0, 40.5),
+    (8.0, 45.5),
+    (4.5, 50.0),
+    (2.0, 53.0),
+    (1.5, 57.5),
+    (-1.0, 54.5),
+    (-4.0, 53.0),
+    (-7.0, 48.5),
+    (-9.5, 42.0),
+    (-10.5, 34.0),
+    (-10.5, 24.0),
+    (-9.5, 12.0),
+)
+# Half the head's thickness across its face.
+KNIGHT_HEAD_HALF_THICKNESS: Final = 5.0
 
 
 def _yaw_quat(yaw: float) -> tuple[float, float, float, float]:
@@ -986,39 +1136,187 @@ def _yaw_quat(yaw: float) -> tuple[float, float, float, float]:
     return (float(np.cos(yaw / 2.0)), 0.0, 0.0, float(np.sin(yaw / 2.0)))
 
 
+def _rim(
+    count: int, radius: float, height: float, size: tuple[float, float, float]
+) -> tuple[_PieceGeom, ...]:
+    """Ring `count` boxes or spheres evenly around the axis, in millimetres."""
+    geoms = []
+    for k in range(count):
+        angle = 2.0 * np.pi * k / count
+        shape = "sphere" if size[1] == 0.0 else "box"
+        geoms.append(
+            _PieceGeom(
+                shape,
+                size,
+                (radius * float(np.cos(angle)), radius * float(np.sin(angle)), height),
+                0.0,
+                _yaw_quat(angle),
+            )
+        )
+    return tuple(geoms)
+
+
+# Drawn details the turned outlines cannot carry, in millimetres: the rook's battlements, the
+# queen's coronet and the king's cross. They have no mass and do not collide.
+PIECE_ORNAMENTS: Final[dict[PieceType, tuple[_PieceGeom, ...]]] = {
+    PieceType.ROOK: _rim(6, 10.25, 45.0, (1.25, 2.4, 2.0)),
+    PieceType.QUEEN: _rim(8, 9.6, 64.8, (1.6, 0.0, 0.0)),
+    PieceType.KING: (
+        _PieceGeom("box", (1.6, 1.6, 6.5), (0.0, 0.0, 76.5), 0.0),
+        _PieceGeom("box", (4.8, 1.6, 1.6), (0.0, 0.0, 78.5), 0.0),
+    ),
+}
+
+
+def piece_geoms(piece_type: PieceType, scale: float = 1.0) -> tuple[_PieceGeom, ...]:
+    """Size one piece type's primitives for a piece set of another size.
+
+    Args:
+        piece_type: Piece to build.
+        scale: Size of the set relative to `PIECE_GEOMS`. Every length, offsets from the base
+            included, is multiplied by it, and every mass by its cube.
+
+    Returns:
+        The piece's primitives in its own frame, base at the origin.
+
+    Raises:
+        ValueError: If `scale` is not positive.
+    """
+    if scale <= 0.0:
+        raise ValueError(f"scale must be positive, got {scale}")
+    nominal = PIECE_GEOMS[piece_type]
+    if scale == 1.0:
+        return nominal
+    return tuple(
+        replace(
+            geom,
+            size=(scale * geom.size[0], scale * geom.size[1], scale * geom.size[2]),
+            pos=(scale * geom.pos[0], scale * geom.pos[1], scale * geom.pos[2]),
+            mass=scale**3 * geom.mass,
+        )
+        for geom in nominal
+    )
+
+
 def _add_piece(
     parent: mujoco.MjsBody,
     name: str,
     placement: PiecePlacement,
     pos: npt.NDArray[np.float64],
+    scale: float,
+    appearance: Appearance,
+    facing: float,
 ) -> mujoco.MjsBody:
     """Add one free-floating piece to a scene under construction.
+
+    The piece collides as its primitive stack, hidden in the collision group, and is drawn as
+    its turned mesh and ornaments, which neither collide nor carry mass; the knight's head is
+    its own mesh.
 
     Args:
         parent: Body to attach the piece under.
         name: Body name for the piece, also prefixing its geom names.
         placement: Which piece of which colour to build.
         pos: Where the piece's base sits in the parent's frame, in metres.
+        scale: Size of the piece set; see `piece_geoms`.
+        appearance: Shades the piece is drawn in.
+        facing: World yaw, radians, the piece's +x axis is turned to: where the knight looks.
 
     Returns:
-        The piece's body, carrying a free joint and one geom per primitive of its shape.
+        The piece's body, carrying a free joint, one geom named `<name>_g<i>` per collision
+        primitive and drawn geoms named `<name>_v<i>`.
     """
     body = parent.add_body(name=name, pos=list(pos))
     body.add_freejoint()
-    rgba = PIECE_COLOR_RGBA[placement.color]
-    for i, geom in enumerate(PIECE_GEOMS[placement.piece_type]):
+    rgba = list(appearance.piece_rgba(placement.color))
+    turn = np.asarray(_yaw_quat(facing))
+    for i, geom in enumerate(piece_geoms(placement.piece_type, scale)):
         body.add_geom(
             name=f"{name}_g{i}",
             type=_GEOM_TYPES[geom.shape],
             size=list(geom.size),
-            pos=list(geom.pos),
-            quat=list(geom.quat),
+            pos=list(_turned(geom.pos, facing)),
+            quat=list(_compose(turn, geom.quat)),
             mass=geom.mass,
-            rgba=list(rgba),
+            rgba=rgba,
+            group=COLLISION_GROUP,
             solref=list(GRIP_CONTACT_SOLREF),
             solimp=list(GRIP_CONTACT_SOLIMP),
         )
+    visuals = [_PieceGeom("mesh", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.0)]
+    if placement.piece_type is PieceType.KNIGHT:
+        visuals.append(_PieceGeom("head", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.0))
+    visuals.extend(PIECE_ORNAMENTS.get(placement.piece_type, ()))
+    millimetre = 0.001 * scale
+    for i, geom in enumerate(visuals):
+        common = {
+            "name": f"{name}_v{i}",
+            "rgba": rgba,
+            "group": VISUAL_GROUP,
+            "contype": 0,
+            "conaffinity": 0,
+            "mass": 0.0,
+        }
+        if geom.shape in ("mesh", "head"):
+            body.add_geom(
+                type=mujoco.mjtGeom.mjGEOM_MESH,
+                meshname=_piece_mesh_name(placement.piece_type, head=geom.shape == "head"),
+                quat=list(turn),
+                **common,
+            )
+            continue
+        local = (millimetre * geom.pos[0], millimetre * geom.pos[1], millimetre * geom.pos[2])
+        body.add_geom(
+            type=_GEOM_TYPES[geom.shape],
+            size=[millimetre * v for v in geom.size],
+            pos=list(_turned(local, facing)),
+            quat=list(_compose(turn, geom.quat)),
+            **common,
+        )
     return body
+
+
+def _turned(pos: tuple[float, float, float], yaw: float) -> tuple[float, float, float]:
+    """Rotate a body-frame offset about the vertical axis."""
+    c, s = float(np.cos(yaw)), float(np.sin(yaw))
+    return (c * pos[0] - s * pos[1], s * pos[0] + c * pos[1], pos[2])
+
+
+def _compose(first: npt.NDArray[np.float64], then: tuple[float, ...]) -> npt.NDArray[np.float64]:
+    """Return the quaternion of rotating by `then`, then by `first`."""
+    out = np.zeros(4)
+    mujoco.mju_mulQuat(out, first, np.asarray(then, dtype=np.float64))
+    return out
+
+
+def _piece_mesh_name(piece_type: PieceType, *, head: bool = False) -> str:
+    """Name the mesh a piece type is drawn with: its turned body, or the knight's head."""
+    return "piece_knight_head" if head else f"piece_{piece_type.value}"
+
+
+def _add_piece_meshes(spec: mujoco.MjSpec, piece_types: set[PieceType], scale: float) -> None:
+    """Load the drawn meshes of every piece type a scene uses, sized to its set.
+
+    Args:
+        spec: The scene under construction.
+        piece_types: Types standing in the scene; the pawn needs no mesh.
+        scale: Size of the piece set; see `piece_geoms`.
+    """
+    shapes: list[tuple[str, Mesh]] = [
+        (_piece_mesh_name(t), lathe(PIECE_PROFILES[t])) for t in piece_types if t in PIECE_PROFILES
+    ]
+    if PieceType.KNIGHT in piece_types:
+        shapes.append(
+            (
+                _piece_mesh_name(PieceType.KNIGHT, head=True),
+                extrude(KNIGHT_HEAD_OUTLINE, KNIGHT_HEAD_HALF_THICKNESS),
+            )
+        )
+    for name, (verts, faces) in shapes:
+        mesh = spec.add_mesh(name=name)
+        mesh.uservert = verts.ravel().tolist()
+        mesh.userface = faces.ravel().tolist()
+        mesh.scale = [0.001 * scale] * 3
 
 
 @lru_cache(maxsize=4)
@@ -1099,6 +1397,17 @@ def _slab_collision_mesh(
     spec.delete(vendored)
 
 
+def _paint_printed_parts(spec: mujoco.MjSpec) -> None:
+    """Draw every arm material except the servos' in the printed-part colour.
+
+    Args:
+        spec: The freshly loaded arm asset, before anything else adds materials to it.
+    """
+    for material in spec.materials:
+        if not material.name.startswith(SERVO_MATERIAL_PREFIX):
+            material.rgba = list(PRINTED_PART_RGBA)
+
+
 def _split_hand_collision(spec: mujoco.MjSpec) -> None:
     """Give both jaws collision geometry that follows the meshes they are drawn from.
 
@@ -1137,16 +1446,18 @@ def build_scene(desc: SceneDescription) -> tuple[mujoco.MjModel, SceneIndex]:
     """Assemble the arm, table, board and pieces into one compiled scene.
 
     Args:
-        desc: What to build: where the board stands, which pieces are on it, where the wrist
-            camera is mounted, the arm's resting pose, and the pinch offset the hand is
-            built for. The offset must match the piece the episode lifts, since the site it
-            places is what every grasp is solved against.
+        desc: What to build: where the board stands and how large its squares are, which
+            pieces are on it at what size, the shades of both, where the wrist camera is
+            mounted, the arm's resting pose, and the pinch offset the hand is built for. The
+            offset must match the piece the episode lifts, since the site it places is what
+            every grasp is solved against.
 
     Returns:
         The compiled model and the name-to-id lookup into it. Take state from `make_data`
         rather than building it directly, so the arm starts at rest.
     """
     spec = mujoco.MjSpec.from_file(str(SO101_XML_PATH))
+    _paint_printed_parts(spec)
     spec.visual.global_.offwidth = RENDER_OFFWIDTH
     spec.visual.global_.offheight = RENDER_OFFHEIGHT
     spec.option.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
@@ -1186,7 +1497,7 @@ def build_scene(desc: SceneDescription) -> tuple[mujoco.MjModel, SceneIndex]:
         name="board_base",
         type=mujoco.mjtGeom.mjGEOM_BOX,
         size=[board_half_extent, board_half_extent, BOARD_BASE_HALF_THICKNESS],
-        rgba=list(BOARD_BASE_RGBA),
+        rgba=list(desc.appearance.board_base_rgba),
     )
 
     board = Board()
@@ -1206,15 +1517,22 @@ def build_scene(desc: SceneDescription) -> tuple[mujoco.MjModel, SceneIndex]:
                     (rank_index - 3.5) * board_pose.square_pitch,
                     BOARD_BASE_HALF_THICKNESS,
                 ],
-                rgba=list(DARK_SQUARE_RGBA if dark else LIGHT_SQUARE_RGBA),
+                rgba=list(
+                    desc.appearance.dark_square_rgba if dark else desc.appearance.light_square_rgba
+                ),
             )
             square_geom_names[square] = geom_name
 
+    _add_piece_meshes(spec, {p.piece_type for p in desc.pieces}, desc.piece_scale)
     piece_body_names: dict[str, str] = {}
+    # Every piece faces the opponent's side of the board: black down the ranks, white up them.
     for placement in desc.pieces:
         pos = board.placement_to_world(placement, board_pose)
         name = f"piece_{placement.square}"
-        _add_piece(worldbody, name, placement, pos)
+        facing = board_pose.yaw + (
+            -np.pi / 2.0 if placement.color is PieceColor.BLACK else np.pi / 2.0
+        )
+        _add_piece(worldbody, name, placement, pos, desc.piece_scale, desc.appearance, facing)
         piece_body_names[placement.square] = name
 
     mount = desc.wrist_camera_mount

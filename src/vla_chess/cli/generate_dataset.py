@@ -16,7 +16,7 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
@@ -44,6 +44,7 @@ from vla_chess.dataset.episode import (
 )
 from vla_chess.dataset.observe import DEFAULT_FPS
 from vla_chess.dataset.start_flag import with_start_flag
+from vla_chess.grasp.solver import GRASP_HEIGHT
 from vla_chess.sim.positions import (
     NeighbourKnobs,
     jitter_pieces,
@@ -60,6 +61,7 @@ from vla_chess.sim.scene import (
     arm_joint_limits,
     build_scene,
 )
+from vla_chess.sim.variation import SceneVariation, VariationKnobs, sample_variation
 
 if TYPE_CHECKING:
     # writer imports lerobot, which lives only in the datagen env; keep it out of this module's
@@ -86,6 +88,10 @@ NEIGHBOUR_STREAM: Final = 2
 
 # Seed-sequence entry that keeps a slot's start pose independent of its other draws.
 START_STREAM: Final = 3
+
+# Seed-sequence entry that keeps a slot's board size, piece size and shades independent of its
+# other draws.
+VARIATION_STREAM: Final = 4
 
 # Exp 2 distance-specific labels. Image + state alone can't tell a one- from a two-square push from
 # the same start, so the distance has to ride in the language — which also probes grounding.
@@ -406,6 +412,7 @@ def generate_funnel(
     neighbours: NeighbourKnobs | None = None,
     first_slot: int = 0,
     start: StartKnobs | None = None,
+    variation: VariationKnobs | None = None,
 ) -> dict[str, object]:
     """Generate one kept episode per (move, seed slot) through the sample-then-filter funnel.
 
@@ -453,6 +460,10 @@ def generate_funnel(
         start: When set, each slot begins its move from its own configuration around the resting
             pose, drawn reproducibly from `master_seed` and the slot index and recorded in the
             manifest; the move still ends at rest. None begins every move at rest.
+        variation: When set, each slot draws its own square pitch, piece-set size and board and
+            piece shades, reproducibly from `master_seed` and the slot index, and records them in
+            the manifest; the expert grips the piece at a height scaled with it. None builds
+            every slot at the nominal sizes and shades.
 
     Returns:
         The yield manifest: slots generated, kept count, and per-move attempts/kept/reject tallies.
@@ -473,6 +484,7 @@ def generate_funnel(
     piece_offsets: dict[str, dict[str, list[float]]] = {}
     layouts: dict[str, list[list[str]]] = {}
     start_poses: dict[str, list[float]] = {}
+    variations: dict[str, dict[str, object]] = {}
     limits = None
     if start is not None:
         model, scene_index = build_scene(SceneDescription())
@@ -501,10 +513,18 @@ def generate_funnel(
                     np.random.default_rng([master_seed, index, START_STREAM]),
                 )
                 start_poses[str(index)] = list(start_qpos)
+            drawn = sample_variation(
+                VariationKnobs() if variation is None else variation,
+                np.random.default_rng([master_seed, index, VARIATION_STREAM]),
+            )
+            if variation is not None:
+                variations[str(index)] = _variation_record(drawn)
             move = MoveSpec(
                 source=source,
                 target=target,
                 piece_type=PieceType.PAWN,
+                grasp_height=drawn.piece_scale * GRASP_HEIGHT,
+                piece_scale=drawn.piece_scale,
                 survey_qpos=BIRDS_EYE_ARM_QPOS,
                 start_qpos=start_qpos,
                 instruction_override=label(source, target),
@@ -518,6 +538,7 @@ def generate_funnel(
                 if board_xy_jitter > 0.0 or board_yaw_jitter_deg > 0.0
                 else DEFAULT_BOARD_POSE
             )
+            board_pose = replace(board_pose, square_pitch=drawn.square_pitch)
             if neighbours is not None:
                 layout = random_board(
                     source,
@@ -542,6 +563,7 @@ def generate_funnel(
                 pieces=pieces,
                 board_pose=board_pose,
                 engine_version=engine_version,
+                appearance=drawn.appearance,
             )
             base_seed = master_seed + index * knobs.attempts
             print(f"{head} sampling up to {knobs.attempts} candidates...", flush=True)
@@ -600,6 +622,8 @@ def generate_funnel(
         "layouts": layouts,
         "start": None if start is None else asdict(start),
         "start_poses": start_poses,
+        "variation": None if variation is None else asdict(variation),
+        "variations": variations,
         "dart": None if dart is None else asdict(dart),
         "dart_phase_gains": (
             None if dart is None else {ph.value: list(g) for ph, g in DART_PHASE_GAINS.items()}
@@ -619,6 +643,36 @@ def generate_funnel(
         name = name.replace(".json", f"-shard{shard[0]}of{shard[1]}.json")
     (captures_root / name).write_text(json.dumps(manifest, indent=2))
     return manifest
+
+
+def _variation_record(drawn: SceneVariation) -> dict[str, object]:
+    """Lay out one slot's drawn sizes and shades for the manifest."""
+    return {
+        "square_pitch": drawn.square_pitch,
+        "piece_scale": drawn.piece_scale,
+        "appearance": {name: list(rgba) for name, rgba in asdict(drawn.appearance).items()},
+    }
+
+
+def variation_knobs(args: argparse.Namespace) -> VariationKnobs | None:
+    """Read the scene-variation knobs off a parsed command line.
+
+    Args:
+        args: Parsed arguments of `parse_args`.
+
+    Returns:
+        The knobs, or None when every one is zero.
+
+    Raises:
+        ValueError: If a knob is out of range; see `VariationKnobs`.
+    """
+    knobs = VariationKnobs(
+        square_pitch=args.square_pitch_jitter,
+        piece_scale=args.piece_scale_jitter,
+        shade=args.shade_jitter,
+        tint=args.tint_jitter,
+    )
+    return None if knobs == VariationKnobs() else knobs
 
 
 def serialize(
@@ -760,6 +814,34 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=0.0,
         help="with --funnel, stand every piece up to this many metres off its square centre, drawn "
         "per slot; the expert grasps the pawn where it stands. 0 (default) centres every piece.",
+    )
+    parser.add_argument(
+        "--square-pitch-jitter",
+        type=float,
+        default=0.0,
+        help="with --funnel, draw each slot's square pitch up to this fraction off the nominal, "
+        "e.g. 0.05 for +-5%%; 0 (default) keeps it",
+    )
+    parser.add_argument(
+        "--piece-scale-jitter",
+        type=float,
+        default=0.0,
+        help="with --funnel, draw each slot's piece-set size up to this fraction off the nominal; "
+        "0 (default) keeps it",
+    )
+    parser.add_argument(
+        "--shade-jitter",
+        type=float,
+        default=0.0,
+        help="with --funnel, draw the brightness of each board and piece colour up to this "
+        "fraction off the nominal, per slot; 0 (default) keeps it",
+    )
+    parser.add_argument(
+        "--tint-jitter",
+        type=float,
+        default=0.0,
+        help="with --funnel, shift every colour channel of each board and piece colour by up to "
+        "this much (0-1 scale), per slot; 0 (default) keeps it",
     )
     parser.add_argument(
         "--neighbours",
@@ -996,6 +1078,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--piece-jitter": args.piece_jitter != 0.0,
         "--neighbours": args.neighbours,
         "--start-spread": args.start_spread != 0.0,
+        "--square-pitch-jitter": args.square_pitch_jitter != 0.0,
+        "--piece-scale-jitter": args.piece_scale_jitter != 0.0,
+        "--shade-jitter": args.shade_jitter != 0.0,
+        "--tint-jitter": args.tint_jitter != 0.0,
     }
     if not args.funnel and any(funnel_only.values()):
         given = ", ".join(flag for flag, set_ in funnel_only.items() if set_)
@@ -1031,6 +1117,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     if args.piece_jitter < 0.0:
         print("--piece-jitter must be non-negative", file=sys.stderr, flush=True)
+        return 2
+    try:
+        variation = variation_knobs(args)
+    except ValueError as error:
+        print(f"scene variation: {error}", file=sys.stderr, flush=True)
         return 2
     if args.single_task and args.square_task:
         print("--single-task and --square-task are two labels; pick one", file=sys.stderr)
@@ -1098,6 +1189,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.start_spread > 0.0
                 else None
             ),
+            variation=variation,
         )
         print(
             f"funnel kept {manifest['kept']}/{manifest['slots']} slots; "

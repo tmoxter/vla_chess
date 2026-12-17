@@ -30,10 +30,12 @@ from vla_chess.sensor.render import CameraSpec, Renderer
 from vla_chess.sim.positions import placement_on, starting_position
 from vla_chess.sim.scene import (
     BIRDS_EYE_ARM_QPOS,
+    DEFAULT_APPEARANCE,
     DEFAULT_BOARD_POSE,
     RENDER_OFFHEIGHT,
     RENDER_OFFWIDTH,
     WRIST_CAMERA_NAME,
+    Appearance,
     BoardPose,
     PiecePlacement,
     SceneDescription,
@@ -137,6 +139,7 @@ def move_scene_description(
     pieces: Sequence[PiecePlacement],
     board_pose: BoardPose,
     survey_qpos: ArmQpos,
+    appearance: Appearance = DEFAULT_APPEARANCE,
 ) -> SceneDescription:
     """Assemble the scene description one move is planned and executed against.
 
@@ -148,9 +151,11 @@ def move_scene_description(
         pieces: The board layout to build, one placement per occupied square.
         board_pose: Where the board stands in the world.
         survey_qpos: Arm configuration the scene starts and rests at between legs.
+        appearance: Shades of the board and pieces.
 
     Returns:
-        The description `build_scene` assembles the move's model from.
+        The description `build_scene` assembles the move's model from, its pieces built at
+        the move's `piece_scale`.
 
     Raises:
         ValueError: If the source square is empty in `pieces`, or the piece standing on it is
@@ -169,7 +174,11 @@ def move_scene_description(
         board_pose=board_pose,
         pieces=tuple(pieces),
         arm_qpos=survey_qpos,
-        pinch_offset=pinch_offset_for(grip_radius(spec.piece_type, spec.grasp_height)),
+        pinch_offset=pinch_offset_for(
+            grip_radius(spec.piece_type, spec.grasp_height, spec.piece_scale)
+        ),
+        piece_scale=spec.piece_scale,
+        appearance=appearance,
     )
 
 
@@ -229,6 +238,7 @@ class EpisodeRunner:
         survey_qpos: ArmQpos = BIRDS_EYE_ARM_QPOS,
         cameras: Sequence[CameraSpec] = (WRIST_CAMERA,),
         engine_version: str = ENGINE_VERSION_UNKNOWN,
+        appearance: Appearance = DEFAULT_APPEARANCE,
     ) -> None:
         """Fix the board and capture settings every episode this runner produces shares.
 
@@ -243,6 +253,7 @@ class EpisodeRunner:
             engine_version: Identifier of the engine that produced the episodes, stamped onto
                 each. Pass the git SHA (see `git_engine_version`) so a dataset can be traced
                 back to the code that generated it.
+            appearance: Shades of the board and pieces.
         """
         self._fps = fps
         self._control_hz = control_hz
@@ -251,6 +262,7 @@ class EpisodeRunner:
         self._survey_qpos = survey_qpos
         self._cameras = tuple(cameras)
         self._engine_version = engine_version
+        self._appearance = appearance
 
     def run(self, spec: MoveSpec, *, seed: int = 0) -> Episode:
         """Plan, execute and record one move.
@@ -270,7 +282,7 @@ class EpisodeRunner:
             PlanInfeasible: If either anchor has no collision-free fingers-down pose.
         """
         description = move_scene_description(
-            spec, self._pieces, self._board_pose, self._survey_qpos
+            spec, self._pieces, self._board_pose, self._survey_qpos, self._appearance
         )
         model, index = build_scene(description)
 
@@ -344,7 +356,7 @@ class EpisodeRunner:
             ValueError: If the source square does not carry the move's piece.
         """
         description = move_scene_description(
-            move, self._pieces, self._board_pose, self._survey_qpos
+            move, self._pieces, self._board_pose, self._survey_qpos, self._appearance
         )
         model, index = build_scene(description)
         draw_seed = base_seed if plan_seed is None else plan_seed

@@ -127,6 +127,11 @@ def test_move_spec_rejects_a_null_move() -> None:
         MoveSpec(source="d7", target="d7", piece_type=PieceType.PAWN)
 
 
+def test_move_spec_rejects_a_sizeless_piece() -> None:
+    with pytest.raises(ValueError, match="piece_scale"):
+        MoveSpec(source="d7", target="d6", piece_type=PieceType.PAWN, piece_scale=0.0)
+
+
 def test_move_spec_rejects_a_hover_below_the_grasp() -> None:
     with pytest.raises(ValueError, match="hover height"):
         MoveSpec(
@@ -180,8 +185,8 @@ def test_the_grasp_stops_short_of_the_mechanical_stop() -> None:
 
 def test_a_wider_piece_is_gripped_with_the_jaws_further_apart() -> None:
     pawn = {w.phase: w for w in stub_plan(piece_type=PieceType.PAWN).waypoints}
-    queen = {w.phase: w for w in stub_plan(piece_type=PieceType.QUEEN).waypoints}
-    assert queen[Phase.GRASP].gripper > pawn[Phase.GRASP].gripper
+    rook = {w.phase: w for w in stub_plan(piece_type=PieceType.ROOK).waypoints}
+    assert rook[Phase.GRASP].gripper > pawn[Phase.GRASP].gripper
 
 
 def test_the_grasp_and_release_sit_over_their_own_squares() -> None:

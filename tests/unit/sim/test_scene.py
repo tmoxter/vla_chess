@@ -3,9 +3,12 @@ import numpy as np
 import pytest
 
 from vla_chess.grasp.solver import GRASP_HEIGHT
+from vla_chess.sim.meshing import lathe
 from vla_chess.sim.scene import (
     APPROACH_MARGIN,
+    COLLISION_GROUP,
     CONTACT_FRICTION,
+    DEFAULT_BOARD_POSE,
     DEFAULT_GRIP_RADIUS,
     DEFAULT_PINCH_OFFSET,
     FIXED_FACE_INSET,
@@ -17,19 +20,26 @@ from vla_chess.sim.scene import (
     GRIPPER_TORQUE_FRACTION,
     MOVING_JAW_BODY_NAME,
     NOSLIP_ITERATIONS,
+    PIECE_PROFILES,
+    PRINTED_PART_RGBA,
+    SERVO_MATERIAL_PREFIX,
     SO101_XML_PATH,
+    VISUAL_GROUP,
+    Appearance,
     Board,
     BoardPose,
     PieceColor,
     PiecePlacement,
     PieceType,
     SceneDescription,
+    _radius_at,
     build_scene,
     denormalize_gripper,
     grip_command,
     grip_radius,
     jaw_gap,
     normalize_gripper,
+    piece_geoms,
     pinch_offset_for,
     ready_command,
 )
@@ -183,6 +193,137 @@ class TestGripRadius:
         assert max(self.radii().values()) <= DEFAULT_GRIP_RADIUS + 1e-9
 
 
+class TestPieceScale:
+    """A piece set drawn at another size is the same shape, scaled about its base."""
+
+    @pytest.mark.parametrize("piece_type", list(PieceType))
+    def test_every_primitive_grows_about_the_base(self, piece_type: PieceType) -> None:
+        for nominal, scaled in zip(
+            piece_geoms(piece_type), piece_geoms(piece_type, 1.1), strict=True
+        ):
+            assert scaled.shape == nominal.shape
+            assert scaled.size == pytest.approx(tuple(1.1 * v for v in nominal.size))
+            assert scaled.pos == pytest.approx(tuple(1.1 * v for v in nominal.pos))
+            assert scaled.mass == pytest.approx(1.1**3 * nominal.mass)
+
+    def test_unit_scale_is_the_nominal_set(self) -> None:
+        assert piece_geoms(PieceType.PAWN, 1.0) == piece_geoms(PieceType.PAWN)
+
+    def test_a_scale_must_be_positive(self) -> None:
+        with pytest.raises(ValueError, match="scale"):
+            piece_geoms(PieceType.PAWN, 0.0)
+
+    def test_a_scaled_pawn_is_gripped_by_its_scaled_head(self) -> None:
+        assert grip_radius(PieceType.PAWN, 1.1 * GRASP_HEIGHT, 1.1) == pytest.approx(0.011)
+
+    def test_the_built_pieces_carry_the_scene_scale(self) -> None:
+        pawn = PiecePlacement("d7", PieceType.PAWN, PieceColor.BLACK)
+        model, _ = build_scene(SceneDescription(pieces=(pawn,), piece_scale=0.9))
+        head = piece_geoms(PieceType.PAWN, 0.9)[-1]
+        geom = model.geom("piece_d7_g2")
+        assert geom.size[0] == pytest.approx(head.size[0])
+        assert geom.pos[2] == pytest.approx(head.pos[2])
+
+    def test_a_scene_rejects_a_nonpositive_scale(self) -> None:
+        with pytest.raises(ValueError, match="piece_scale"):
+            SceneDescription(piece_scale=0.0)
+
+
+class TestDrawnPieces:
+    """Pieces other than the pawn are drawn as meshes over hidden collision primitives."""
+
+    @staticmethod
+    def _scene(*placements: PiecePlacement) -> mujoco.MjModel:
+        model, _ = build_scene(SceneDescription(pieces=placements))
+        return model
+
+    @staticmethod
+    def _geoms(model: mujoco.MjModel, body: str) -> list[int]:
+        body_id = model.body(body).id
+        return [g for g in range(model.ngeom) if int(model.geom_bodyid[g]) == body_id]
+
+    @pytest.mark.parametrize("piece_type", list(PieceType))
+    def test_the_drawn_geoms_neither_collide_nor_weigh(self, piece_type: PieceType) -> None:
+        model = self._scene(PiecePlacement("d4", piece_type, PieceColor.WHITE))
+        drawn = [
+            g for g in self._geoms(model, "piece_d4") if model.geom(g).name.startswith("piece_d4_v")
+        ]
+        assert any(model.geom_type[g] == mujoco.mjtGeom.mjGEOM_MESH for g in drawn)
+        for g in drawn:
+            assert model.geom_group[g] == VISUAL_GROUP
+            assert model.geom_contype[g] == 0 and model.geom_conaffinity[g] == 0
+        nominal = sum(geom.mass for geom in piece_geoms(piece_type))
+        assert model.body_mass[model.body("piece_d4").id] == pytest.approx(nominal)
+
+    @pytest.mark.parametrize("piece_type", list(PieceType))
+    def test_the_collision_primitives_are_hidden(self, piece_type: PieceType) -> None:
+        model = self._scene(PiecePlacement("d4", piece_type, PieceColor.WHITE))
+        names = [f"piece_d4_g{i}" for i in range(len(piece_geoms(piece_type)))]
+        assert all(model.geom(name).group == COLLISION_GROUP for name in names)
+
+    def test_the_pawn_is_drawn_inside_the_primitives_it_collides_as(self) -> None:
+        verts, _ = lathe(PIECE_PROFILES[PieceType.PAWN])
+        radius = np.hypot(verts[:, 0], verts[:, 1]) / 1000.0
+        height = verts[:, 2] / 1000.0
+        bound = np.zeros_like(radius)
+        for geom in piece_geoms(PieceType.PAWN):
+            bound = np.maximum(bound, [_radius_at(geom, h) for h in height])
+        assert np.all(radius <= bound + 1e-6)
+
+    def test_the_pawn_is_drawn_with_the_head_the_jaws_close_on(self) -> None:
+        profile = PIECE_PROFILES[PieceType.PAWN]
+        head = piece_geoms(PieceType.PAWN)[-1]
+        widest = max(r for r, z in profile if z > 0.034 * 1000)
+        assert widest / 1000.0 == pytest.approx(head.size[0], abs=1e-4)
+
+    @pytest.mark.parametrize(
+        ("color", "forward"), [(PieceColor.BLACK, -1.0), (PieceColor.WHITE, 1.0)]
+    )
+    def test_a_knight_looks_toward_the_opponent(self, color: PieceColor, forward: float) -> None:
+        model = self._scene(PiecePlacement("d4", PieceType.KNIGHT, color))
+        data = mujoco.MjData(model)
+        mujoco.mj_kinematics(model, data)
+        snout = model.geom("piece_d4_g3").id
+        base = model.body("piece_d4").id
+        offset = data.geom_xpos[snout] - data.xpos[base]
+        rank_axis = np.array([-np.sin(DEFAULT_BOARD_POSE.yaw), np.cos(DEFAULT_BOARD_POSE.yaw), 0.0])
+        assert forward * float(offset @ rank_axis) > 0.005
+
+
+class TestAppearance:
+    """Board and piece shades come from the scene's appearance."""
+
+    SHADES = Appearance(
+        light_square_rgba=(0.8, 0.7, 0.6, 1.0),
+        dark_square_rgba=(0.3, 0.2, 0.1, 1.0),
+        board_base_rgba=(0.2, 0.15, 0.1, 1.0),
+        white_piece_rgba=(0.85, 0.8, 0.75, 1.0),
+        black_piece_rgba=(0.15, 0.1, 0.05, 1.0),
+    )
+
+    def test_squares_base_and_pieces_take_their_shades(self) -> None:
+        pieces = (
+            PiecePlacement("d7", PieceType.PAWN, PieceColor.BLACK),
+            PiecePlacement("e2", PieceType.PAWN, PieceColor.WHITE),
+        )
+        model, _ = build_scene(SceneDescription(pieces=pieces, appearance=self.SHADES))
+        assert model.geom("sq_a1").rgba == pytest.approx(self.SHADES.dark_square_rgba)
+        assert model.geom("sq_b1").rgba == pytest.approx(self.SHADES.light_square_rgba)
+        assert model.geom("board_base").rgba == pytest.approx(self.SHADES.board_base_rgba)
+        assert model.geom("piece_d7_g0").rgba == pytest.approx(self.SHADES.black_piece_rgba)
+        assert model.geom("piece_e2_g0").rgba == pytest.approx(self.SHADES.white_piece_rgba)
+
+    def test_a_shade_must_be_an_opaque_colour(self) -> None:
+        with pytest.raises(ValueError, match="light_square_rgba"):
+            Appearance(
+                light_square_rgba=(1.2, 0.7, 0.6, 1.0),
+                dark_square_rgba=(0.3, 0.2, 0.1, 1.0),
+                board_base_rgba=(0.2, 0.15, 0.1, 1.0),
+                white_piece_rgba=(0.85, 0.8, 0.75, 1.0),
+                black_piece_rgba=(0.15, 0.1, 0.05, 1.0),
+            )
+
+
 class TestPinchOffset:
     """The pinch site is the middle of the jaws when they are closed on the piece."""
 
@@ -238,8 +379,36 @@ class TestJawCommands:
 
     def test_a_wider_piece_is_gripped_with_the_jaws_further_apart(self) -> None:
         pawn = grip_command(grip_radius(PieceType.PAWN, GRASP_HEIGHT), self.RANGE)
-        king = grip_command(grip_radius(PieceType.KING, GRASP_HEIGHT), self.RANGE)
-        assert king > pawn
+        rook = grip_command(grip_radius(PieceType.ROOK, GRASP_HEIGHT), self.RANGE)
+        assert grip_radius(PieceType.ROOK, GRASP_HEIGHT) > grip_radius(PieceType.PAWN, GRASP_HEIGHT)
+        assert rook > pawn
+
+
+class TestArmColour:
+    """The printed parts of the arm are drawn in the colour of the physical arm."""
+
+    def test_every_printed_part_is_drawn_in_the_printed_colour(self) -> None:
+        model, _ = build_scene(SceneDescription())
+        printed = [
+            model.mat_rgba[i]
+            for i in range(model.nmat)
+            if model.material(i).name.endswith("_so101_v1_material")
+            or model.material(i).name.endswith("_so101_v2_material")
+        ]
+        assert printed
+        np.testing.assert_allclose(printed, [PRINTED_PART_RGBA] * len(printed))
+
+    def test_the_servos_keep_their_own_colour(self) -> None:
+        vendored = mujoco.MjModel.from_xml_path(str(SO101_XML_PATH))
+        model, _ = build_scene(SceneDescription())
+        servos = [
+            model.material(i).name
+            for i in range(model.nmat)
+            if model.material(i).name.startswith(SERVO_MATERIAL_PREFIX)
+        ]
+        assert servos
+        for name in servos:
+            np.testing.assert_allclose(model.material(name).rgba, vendored.material(name).rgba)
 
 
 class TestContactModel:
@@ -274,7 +443,9 @@ class TestContactModel:
             and "_slab" in (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, g) or "")
         ]
         piece = [
-            g for g in range(model.ngeom) if int(model.geom_bodyid[g]) == index.piece_body_id["e2"]
+            g
+            for g in range(model.ngeom)
+            if int(model.geom_bodyid[g]) == index.piece_body_id["e2"] and model.geom_contype[g] != 0
         ]
         assert faces and piece
         for g in faces + piece:

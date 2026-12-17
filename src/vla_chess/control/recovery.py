@@ -249,7 +249,7 @@ def plan_recovery(
         grasp_prefer=(float(arm[0]), float(arm[1]), float(arm[2]), float(arm[3]), float(arm[4])),
     )
     legs = {waypoint.phase: i for i, waypoint in enumerate(base.waypoints)}
-    radius = grip_radius(spec.piece_type, spec.grasp_height)
+    radius = grip_radius(spec.piece_type, spec.grasp_height, spec.piece_scale)
     grip = grip_command(radius, index.gripper_joint_range)
     ready = ready_command(radius, spec.standoff, index.gripper_joint_range)
     tcp = assessment.tcp

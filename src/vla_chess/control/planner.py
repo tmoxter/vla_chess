@@ -153,7 +153,11 @@ class MoveSpec:
     target: str
     piece_type: PieceType
     hover_height: float = HOVER_HEIGHT
+    # Height of the TCP above the piece's base while gripping. Scale it with `piece_scale`, so
+    # the fingers close on the same part of a larger or smaller piece.
     grasp_height: float = GRASP_HEIGHT
+    # Size of the piece set relative to the nominal one; see `scene.piece_geoms`.
+    piece_scale: float = 1.0
     standoff: float = GRASP_STANDOFF
     survey_qpos: ArmQpos = BIRDS_EYE_ARM_QPOS
     survey_dwell: float = 1.0
@@ -178,9 +182,12 @@ class MoveSpec:
         """Reject a move no plan can be laid out for.
 
         Raises:
-            ValueError: If the piece is asked to move to the square it already stands on, or
-                if the hover height does not clear the grasp height.
+            ValueError: If the piece is asked to move to the square it already stands on, if
+                the hover height does not clear the grasp height, or if `piece_scale` is not
+                positive.
         """
+        if self.piece_scale <= 0.0:
+            raise ValueError(f"piece_scale must be positive, got {self.piece_scale}")
         if self.source == self.target:
             raise ValueError(f"source and target are the same square: {self.source}")
         if self.hover_height <= self.grasp_height:
@@ -390,7 +397,7 @@ def plan_move(
     board, board_pose = index.board, index.board_pose
     # A piece rests its base on the playing surface, so the height the jaws close at is the
     # same number measured from the surface or from the piece's own foot.
-    radius = grip_radius(spec.piece_type, spec.grasp_height)
+    radius = grip_radius(spec.piece_type, spec.grasp_height, spec.piece_scale)
     grip = grip_command(radius, index.gripper_joint_range)
     ready = ready_command(radius, spec.standoff, index.gripper_joint_range)
     ready_qpos = denormalize_gripper(ready, index.gripper_joint_range)
@@ -623,7 +630,7 @@ def plan_tilted_move(
             — the move cannot be attempted, as opposed to attempted and rejected by physics.
     """
     board, board_pose = index.board, index.board_pose
-    radius = grip_radius(spec.piece_type, spec.grasp_height)
+    radius = grip_radius(spec.piece_type, spec.grasp_height, spec.piece_scale)
     grip = grip_command(radius, index.gripper_joint_range)
     ready = ready_command(radius, spec.standoff, index.gripper_joint_range)
 
