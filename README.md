@@ -1,10 +1,18 @@
-## Work in progress
+## SO-101 as a chess opponent and VLA fine-tuning and productization testbed
 
-Experimenting with hierarchical embodied agents, built on a SO-101 arm, LeRobot, and a fine-tuned VLA, currently SmolVLA. It plays physical chess against a human. It also serves as a testbed for some system 1 vs. system 2 inspired planning and execution collaboration (e.g. the planner needs tool usage to operate the chess engine) as well as affordance-weighted guidance (e.g. I want it to play on the pareto front of moves that land and moves that are good, since thats the only way I can beat it).
+Experimenting with hierarchical embodied agents, built on a SO-101 arm, LeRobot, and a fine-tuned VLA, currently SmolVLA. It plays physical chess against a human. It also serves as a testbed for some system 1 vs. system 2 inspired planning and execution collaboration (e.g. the planner needs tool usage to operate the chess engine) as well as affordance-weighted guidance.
 
 ![The arm moving a black pawn from g6 to g5 in a Sicilian Dragon middlegame, seen from the wrist camera (left) and from the side (right)](docs/media/demo-g6g5-dragon.gif)
 
-A simulated demonstration: g6→g5 in a Sicilian Dragon middlegame, from the wrist camera the policy sees (left) and from the side (right).
+## Progress
+- Simulation environment and episode planning (mujoco)
+    - Using noisy IK to solve diverse trajectories, varying board and piece sizes and shades to enable generalization to real boards
+- Training pipeline efficiently streaming synthetic data directly into training with episode pooling to serve as a buffer for varying ratios of training and simulation / rendering (hardware dependent)
+- Gradually increasing training complexity from single pawn movement on empty boards to moving all pawns on crowded boards
+    - Generalizing well to new episodes in-distribution (start and target squares shown in training); working on learning the grid (generalization to new squares). Visiting all squares during training is feasible (cardinality-wise).
+    - DART and DAgger proved helpful, DSRL not much so far
+- Outstanding: sim-to-real, agent harness with VLM planner, chess engine, voice integration, VLA steering
+
 
 Source layout (`src/vla_chess/`):
 
