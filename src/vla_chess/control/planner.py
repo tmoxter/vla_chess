@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
@@ -102,6 +103,11 @@ class Waypoint:
     A Cartesian leg may also name an `approach_axis`: the unit direction the fingers should
     point along while it is flown, for a tilted grasp on a square no fingers-down pose reaches.
     Left unset, the leg is flown fingers-down, the default every vertical grasp uses.
+
+    A leg with a `lead` begins that many seconds before the previous leg ends, and the two
+    motions add up over the overlap, so the arm flows through the junction instead of stopping
+    at it. The path then rounds the corner between the two legs, so a lead belongs only where
+    nothing is in contact.
     """
 
     phase: Phase
@@ -110,6 +116,7 @@ class Waypoint:
     position: tuple[float, float, float] | None = None
     qpos: ArmQpos | None = None
     approach_axis: tuple[float, float, float] | None = None
+    lead: float = 0.0
 
     def __post_init__(self) -> None:
         """Reject a leg that says nowhere to go, or takes no time getting there.
@@ -117,7 +124,8 @@ class Waypoint:
         Raises:
             ValueError: If the waypoint carries neither or both of a position and a
                 configuration, if its duration is not positive, if its jaw command falls
-                outside the normalised range, or if an approach axis rides a joint-space leg.
+                outside the normalised range, if an approach axis rides a joint-space leg, or if
+                its lead is negative or longer than half the leg.
         """
         if self.approach_axis is not None and self.position is None:
             raise ValueError(
@@ -131,6 +139,10 @@ class Waypoint:
             )
         if self.duration <= 0.0:
             raise ValueError(f"{self.phase.value}: duration must be positive, got {self.duration}")
+        if not 0.0 <= self.lead <= 0.5 * self.duration:
+            raise ValueError(
+                f"{self.phase.value}: lead must lie in [0, {0.5 * self.duration}], got {self.lead}"
+            )
         if not 0.0 <= self.gripper <= 100.0:
             raise ValueError(
                 f"{self.phase.value}: gripper must lie in [0, 100], got {self.gripper}"
@@ -162,18 +174,19 @@ class MoveSpec:
     piece_scale: float = 1.0
     standoff: float = GRASP_STANDOFF
     survey_qpos: ArmQpos = BIRDS_EYE_ARM_QPOS
-    survey_dwell: float = 1.0
+    survey_dwell: float = 0.5
     # The configuration the move begins from, held for `survey_dwell` before the approach; the
     # move still ends at `survey_qpos`. None begins at `survey_qpos`.
     start_qpos: ArmQpos | None = None
     # A configuration that looks at the move's squares, turned to after the start and held for
-    # `look_dwell` before the approach. None goes straight from the start to the approach.
+    # `look_dwell` before the approach; with no dwell the arm turns through it into the
+    # approach. None goes straight from the start to the approach.
     look_start_qpos: ArmQpos | None = None
     # A configuration that looks at the squares again, where the move ends instead of
     # `survey_qpos`. None ends at `survey_qpos`.
     look_end_qpos: ArmQpos | None = None
     look_duration: float = 1.5
-    look_dwell: float = 0.5
+    look_dwell: float = 0.0
     approach_duration: float = 2.5
     descend_duration: float = 1.5
     grasp_duration: float = 1.2
@@ -183,6 +196,10 @@ class MoveSpec:
     release_duration: float = 1.2
     retreat_duration: float = 1.2
     return_duration: float = 2.5
+    # Seconds each leg through free space begins before the previous one ends (`Waypoint.lead`):
+    # the approach after a look, the descent onto the hover, the transport, the place and the
+    # return. The legs that grip, lift, release and retreat start from rest.
+    blend: float = 0.4
     # Overrides the square-naming default label. Set it when the demonstration teaches a task
     # phrased without coordinates — a lone pawn pushed forward is told "move the pawn one field
     # forward", not "from d7 to d6" — so the instruction matches what the scene actually shows.
@@ -194,11 +211,14 @@ class MoveSpec:
         Raises:
             ValueError: If the piece is asked to move to the square it already stands on, if
                 the hover height does not clear the grasp height, if `piece_scale` is not
-                positive, or if a look leg takes no time.
+                positive, if the look leg takes no time, or if the look dwell or the blend is
+                negative.
         """
-        for name in ("look_duration", "look_dwell"):
-            if getattr(self, name) <= 0.0:
-                raise ValueError(f"{name} must be positive, got {getattr(self, name)}")
+        if self.look_duration <= 0.0:
+            raise ValueError(f"look_duration must be positive, got {self.look_duration}")
+        for name in ("look_dwell", "blend"):
+            if getattr(self, name) < 0.0:
+                raise ValueError(f"{name} must not be negative, got {getattr(self, name)}")
         if self.piece_scale <= 0.0:
             raise ValueError(f"piece_scale must be positive, got {self.piece_scale}")
         if self.source == self.target:
@@ -243,6 +263,24 @@ class Plan:
     hover_source_qpos: ArmQpos
     hover_target_qpos: ArmQpos
     instruction: str
+
+    def __post_init__(self) -> None:
+        """Reject legs that overlap more than the executor can fly.
+
+        Raises:
+            ValueError: If the first leg has a lead, there being no leg before it to overlap,
+                or if a leg's lead is longer than half the leg before it.
+        """
+        if self.waypoints and self.waypoints[0].lead != 0.0:
+            raise ValueError(
+                f"the first leg ({self.waypoints[0].phase.value}) has no leg before it to lead"
+            )
+        for before, after in itertools.pairwise(self.waypoints):
+            if after.lead > 0.5 * before.duration:
+                raise ValueError(
+                    f"{after.phase.value}: lead {after.lead} exceeds half the "
+                    f"{before.phase.value} leg before it ({before.duration})"
+                )
 
     def phases(self) -> tuple[Phase, ...]:
         """List the phases this plan passes through.
@@ -465,14 +503,30 @@ def plan_move(
     waypoints = (
         Waypoint(Phase.SURVEY_START, spec.survey_dwell, ready, qpos=spec.begin_qpos),
         Waypoint(Phase.APPROACH, spec.approach_duration, ready, qpos=hover_source),
-        Waypoint(Phase.DESCEND, spec.descend_duration, ready, position=source_stand_xyz),
+        Waypoint(
+            Phase.DESCEND,
+            spec.descend_duration,
+            ready,
+            position=source_stand_xyz,
+            lead=spec.blend,
+        ),
         Waypoint(Phase.GRASP, spec.grasp_duration, grip, position=source_grasp_xyz),
         Waypoint(Phase.LIFT, spec.lift_duration, grip, position=source_hover_xyz),
-        Waypoint(Phase.TRANSPORT, spec.transport_duration, grip, position=target_hover_xyz),
-        Waypoint(Phase.PLACE, spec.place_duration, grip, position=target_place_xyz),
+        Waypoint(
+            Phase.TRANSPORT,
+            spec.transport_duration,
+            grip,
+            position=target_hover_xyz,
+            lead=spec.blend,
+        ),
+        Waypoint(
+            Phase.PLACE, spec.place_duration, grip, position=target_place_xyz, lead=spec.blend
+        ),
         Waypoint(Phase.RELEASE, spec.release_duration, ready, position=target_stand_xyz),
         Waypoint(Phase.RETREAT, spec.retreat_duration, ready, position=target_hover_xyz),
-        Waypoint(Phase.SURVEY_END, spec.return_duration, ready, qpos=spec.survey_qpos),
+        Waypoint(
+            Phase.SURVEY_END, spec.return_duration, ready, qpos=spec.survey_qpos, lead=spec.blend
+        ),
     )
     return Plan(
         spec=spec,
@@ -722,16 +776,29 @@ def plan_tilted_move(
     tgt = (float(tgt_axis[0]), float(tgt_axis[1]), float(tgt_axis[2]))
     look: tuple[Waypoint, ...] = ()
     if spec.look_start_qpos is not None:
-        look = (
-            Waypoint(Phase.LOOK, spec.look_duration, ready, qpos=spec.look_start_qpos),
-            Waypoint(Phase.LOOK, spec.look_dwell, ready, qpos=spec.look_start_qpos),
-        )
+        look = (Waypoint(Phase.LOOK, spec.look_duration, ready, qpos=spec.look_start_qpos),)
+        if spec.look_dwell > 0.0:
+            look = (*look, Waypoint(Phase.LOOK, spec.look_dwell, ready, qpos=spec.look_start_qpos))
+    # The approach flows out of a look the arm turns through, and starts from rest otherwise.
+    turns_through = spec.look_start_qpos is not None and spec.look_dwell == 0.0
+    approach_lead = spec.blend if turns_through else 0.0
     waypoints = (
         Waypoint(Phase.SURVEY_START, spec.survey_dwell, ready, qpos=spec.begin_qpos),
         *look,
-        Waypoint(Phase.APPROACH, spec.approach_duration, ready, qpos=hover_src_tuple),
         Waypoint(
-            Phase.DESCEND, spec.descend_duration, ready, position=src_stand, approach_axis=src
+            Phase.APPROACH,
+            spec.approach_duration,
+            ready,
+            qpos=hover_src_tuple,
+            lead=approach_lead,
+        ),
+        Waypoint(
+            Phase.DESCEND,
+            spec.descend_duration,
+            ready,
+            position=src_stand,
+            approach_axis=src,
+            lead=spec.blend,
         ),
         Waypoint(Phase.GRASP, spec.grasp_duration, grip, position=grasp_xyz, approach_axis=src),
         Waypoint(Phase.LIFT, spec.lift_duration, grip, position=hover_src_xyz, approach_axis=src),
@@ -741,15 +808,25 @@ def plan_tilted_move(
             grip,
             position=hover_tgt_xyz,
             approach_axis=tgt,
+            lead=spec.blend,
         ),
-        Waypoint(Phase.PLACE, spec.place_duration, grip, position=place_xyz, approach_axis=tgt),
+        Waypoint(
+            Phase.PLACE,
+            spec.place_duration,
+            grip,
+            position=place_xyz,
+            approach_axis=tgt,
+            lead=spec.blend,
+        ),
         Waypoint(
             Phase.RELEASE, spec.release_duration, ready, position=tgt_stand, approach_axis=tgt
         ),
         Waypoint(
             Phase.RETREAT, spec.retreat_duration, ready, position=hover_tgt_xyz, approach_axis=tgt
         ),
-        Waypoint(Phase.SURVEY_END, spec.return_duration, ready, qpos=spec.end_qpos),
+        Waypoint(
+            Phase.SURVEY_END, spec.return_duration, ready, qpos=spec.end_qpos, lead=spec.blend
+        ),
     )
     plan = Plan(
         spec=spec,

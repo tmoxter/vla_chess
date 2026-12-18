@@ -9,7 +9,7 @@ first are the ones the expert would have flown anyway.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Final
 
@@ -280,7 +280,7 @@ def plan_recovery(
             position=target.position,
             approach_axis=target.approach_axis,
         )
-        rest = base.waypoints[legs[direct_phase] + 1 :]
+        rest = _from_rest(base.waypoints[legs[direct_phase] + 1 :])
         return _replace_waypoints(base, (first, *rest))
 
     lead: tuple[Waypoint, ...] = ()
@@ -296,7 +296,7 @@ def plan_recovery(
                 approach_axis=_point(assessment.approach_axis),
             ),
         )
-    resume = base.waypoints[legs[resume_phase] :]
+    resume = _from_rest(base.waypoints[legs[resume_phase] :])
     if resume_phase is Phase.APPROACH:
         hover = np.asarray(base.hover_source_qpos, dtype=np.float64)
         span = float(np.max(np.abs(np.asarray(spec.survey_qpos) - hover)))
@@ -309,7 +309,7 @@ def plan_recovery(
                 approach.gripper,
                 qpos=approach.qpos,
             ),
-            *resume[1:],
+            *_from_rest(resume[1:]),
         )
     return _replace_waypoints(base, (*lead, *resume))
 
@@ -345,6 +345,13 @@ def hold_at_end(plan: Plan, seconds: float) -> Plan:
         approach_axis=last.approach_axis,
     )
     return _replace_waypoints(plan, (*plan.waypoints, hold))
+
+
+def _from_rest(waypoints: tuple[Waypoint, ...]) -> tuple[Waypoint, ...]:
+    """Start the first of some legs from rest rather than overlapping a leg before it."""
+    if not waypoints:
+        return waypoints
+    return (replace(waypoints[0], lead=0.0), *waypoints[1:])
 
 
 def _replace_waypoints(plan: Plan, waypoints: tuple[Waypoint, ...]) -> Plan:

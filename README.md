@@ -2,6 +2,10 @@
 
 Experimenting with hierarchical embodied agents, built on a SO-101 arm, LeRobot, and a fine-tuned VLA, currently SmolVLA. It plays physical chess against a human. It also serves as a testbed for some system 1 vs. system 2 inspired planning and execution collaboration (e.g. the planner needs tool usage to operate the chess engine) as well as affordance-weighted guidance (e.g. I want it to play on the pareto front of moves that land and moves that are good, since thats the only way I can beat it).
 
+![The arm moving a black pawn from g6 to g5 in a Sicilian Dragon middlegame, seen from the wrist camera (left) and from the side (right)](docs/media/demo-g6g5-dragon.gif)
+
+A simulated demonstration: g6→g5 in a Sicilian Dragon middlegame, from the wrist camera the policy sees (left) and from the side (right).
+
 Source layout (`src/vla_chess/`):
 
 | Module | Responsibility |

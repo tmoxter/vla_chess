@@ -114,16 +114,46 @@ LOOK_START = (0.15, -1.10, 0.55, 1.57, -1.52)
 LOOK_END = (0.10, -1.05, 0.50, 1.55, -1.50)
 
 
-def test_a_move_with_a_look_turns_to_it_and_dwells_before_the_approach(
+def test_a_move_with_a_look_turns_through_it_into_the_approach(
     scene: tuple[object, SceneIndex],
 ) -> None:
     move = replace(MOVE, look_start_qpos=LOOK_START)
-    phases = [w.phase for w in _plan_move(scene, move).waypoints]
-    assert phases[:4] == [Phase.SURVEY_START, Phase.LOOK, Phase.LOOK, Phase.APPROACH]
-    turn, dwell = _plan_move(scene, move).waypoints[1:3]
-    assert turn.qpos == LOOK_START and dwell.qpos == LOOK_START
+    waypoints = _plan_move(scene, move).waypoints
+    assert [w.phase for w in waypoints[:3]] == [Phase.SURVEY_START, Phase.LOOK, Phase.APPROACH]
+    turn, approach = waypoints[1:3]
+    assert turn.qpos == LOOK_START
     assert turn.duration == move.look_duration
-    assert dwell.duration == move.look_dwell
+    assert approach.lead == move.blend
+
+
+def test_a_look_dwell_holds_the_look_and_the_approach_starts_from_rest(
+    scene: tuple[object, SceneIndex],
+) -> None:
+    move = replace(MOVE, look_start_qpos=LOOK_START, look_dwell=0.5)
+    waypoints = _plan_move(scene, move).waypoints
+    assert [w.phase for w in waypoints[:4]] == [
+        Phase.SURVEY_START,
+        Phase.LOOK,
+        Phase.LOOK,
+        Phase.APPROACH,
+    ]
+    assert waypoints[2].qpos == LOOK_START and waypoints[2].duration == 0.5
+    assert waypoints[3].lead == 0.0
+
+
+def test_free_space_legs_flow_into_each_other_and_contact_legs_start_from_rest(
+    scene: tuple[object, SceneIndex],
+) -> None:
+    plan = _plan_move(scene, replace(MOVE, look_start_qpos=LOOK_START, look_end_qpos=LOOK_END))
+    leads = {w.phase: w.lead for w in plan.waypoints if w.phase is not Phase.LOOK}
+    blended = {Phase.APPROACH, Phase.DESCEND, Phase.TRANSPORT, Phase.PLACE, Phase.SURVEY_END}
+    assert {phase for phase, lead in leads.items() if lead == MOVE.blend} == blended
+    assert all(lead == 0.0 for phase, lead in leads.items() if phase not in blended)
+
+
+def test_no_blend_flies_every_leg_from_rest(scene: tuple[object, SceneIndex]) -> None:
+    plan = _plan_move(scene, replace(MOVE, look_start_qpos=LOOK_START, blend=0.0))
+    assert all(w.lead == 0.0 for w in plan.waypoints)
 
 
 def test_a_move_with_an_end_look_returns_to_it_rather_than_to_rest(
@@ -149,7 +179,12 @@ def test_the_grasp_roll_is_chosen_from_the_look_the_approach_leaves(
     )
 
 
-@pytest.mark.parametrize("field", ["look_duration", "look_dwell"])
-def test_a_look_leg_must_take_time(field: str) -> None:
+def test_a_look_leg_must_take_time() -> None:
+    with pytest.raises(ValueError, match="look_duration"):
+        replace(MOVE, look_duration=0.0)
+
+
+@pytest.mark.parametrize("field", ["look_dwell", "blend"])
+def test_a_dwell_or_blend_cannot_be_negative(field: str) -> None:
     with pytest.raises(ValueError, match=field):
-        replace(MOVE, **{field: 0.0})
+        replace(MOVE, **{field: -0.1})

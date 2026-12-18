@@ -15,6 +15,7 @@ from vla_chess.control.planner import (
 )
 from vla_chess.grasp.solver import GRASP_HEIGHT
 from vla_chess.sim.scene import (
+    BIRDS_EYE_ARM_QPOS,
     DEFAULT_BOARD_POSE,
     Board,
     BoardPose,
@@ -262,3 +263,33 @@ def test_an_override_replaces_the_coordinate_label() -> None:
 def test_total_duration_adds_the_legs_up() -> None:
     plan = stub_plan()
     assert total_duration(plan.waypoints) == pytest.approx(sum(w.duration for w in plan.waypoints))
+
+
+def _plan_of(*waypoints: Waypoint) -> Plan:
+    return Plan(
+        spec=MoveSpec(source="d7", target="d6", piece_type=PieceType.PAWN),
+        waypoints=waypoints,
+        hover_source_qpos=BIRDS_EYE_ARM_QPOS,
+        hover_target_qpos=BIRDS_EYE_ARM_QPOS,
+        instruction="test",
+    )
+
+
+def test_waypoint_lead_lies_within_half_its_leg() -> None:
+    with pytest.raises(ValueError, match="lead"):
+        Waypoint(Phase.APPROACH, 1.0, 50.0, qpos=BIRDS_EYE_ARM_QPOS, lead=-0.1)
+    with pytest.raises(ValueError, match="lead"):
+        Waypoint(Phase.APPROACH, 1.0, 50.0, qpos=BIRDS_EYE_ARM_QPOS, lead=0.6)
+
+
+def test_a_plan_rejects_a_lead_on_its_first_leg() -> None:
+    with pytest.raises(ValueError, match="first leg"):
+        _plan_of(Waypoint(Phase.APPROACH, 1.0, 50.0, qpos=BIRDS_EYE_ARM_QPOS, lead=0.2))
+
+
+def test_a_plan_rejects_a_lead_over_half_the_leg_before_it() -> None:
+    with pytest.raises(ValueError, match="exceeds half"):
+        _plan_of(
+            Waypoint(Phase.SURVEY_START, 0.4, 50.0, qpos=BIRDS_EYE_ARM_QPOS),
+            Waypoint(Phase.APPROACH, 1.0, 50.0, qpos=BIRDS_EYE_ARM_QPOS, lead=0.3),
+        )

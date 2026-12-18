@@ -90,3 +90,63 @@ def test_a_held_step_lets_the_noise_relax() -> None:
     first, last = result.states[approach[0], :5], result.states[approach[-1], :5]
     command = result.actions[approach[-1], :5]
     assert np.max(np.abs(last - command)) < 0.1 * np.max(np.abs(first - command))
+
+
+SWUNG = (BIRDS_EYE_ARM_QPOS[0] + 0.3, *BIRDS_EYE_ARM_QPOS[1:])
+TILTED = (BIRDS_EYE_ARM_QPOS[0] + 0.3, BIRDS_EYE_ARM_QPOS[1] + 0.2, *BIRDS_EYE_ARM_QPOS[2:])
+
+
+def _swing_then_tilt(lead: float) -> Plan:
+    """Swing the base, then tilt the shoulder: two joint legs meeting at the swung pose."""
+    return Plan(
+        spec=MoveSpec(source="d7", target="d6", piece_type=PieceType.PAWN),
+        waypoints=(
+            Waypoint(Phase.SURVEY_START, 0.2, 50.0, qpos=BIRDS_EYE_ARM_QPOS),
+            Waypoint(Phase.APPROACH, 0.6, 50.0, qpos=SWUNG),
+            Waypoint(Phase.DESCEND, 0.6, 50.0, qpos=TILTED, lead=lead),
+        ),
+        hover_source_qpos=SWUNG,
+        hover_target_qpos=TILTED,
+        instruction="test",
+    )
+
+
+def test_a_leg_without_a_lead_stops_where_the_next_begins() -> None:
+    executor, model, index = _scene()
+    result = executor.run(make_data(model, index), _swing_then_tilt(0.0))
+    speed = np.linalg.norm(np.diff(result.actions[:, :5], axis=0), axis=1)
+    junction = result.phases.index(Phase.DESCEND)
+    assert speed[junction - 1] < 1e-3
+
+
+def test_a_lead_overlaps_the_legs_and_keeps_the_arm_moving_through_the_junction() -> None:
+    executor, model, index = _scene()
+    stop = executor.run(make_data(model, index), _swing_then_tilt(0.0))
+    flow = executor.run(make_data(model, index), _swing_then_tilt(0.2))
+    hz = executor.control_hz
+    assert len(flow.actions) == len(stop.actions) - round(0.2 * hz)
+    np.testing.assert_allclose(flow.actions[-1, :5], TILTED, atol=1e-12)
+    speed = np.linalg.norm(np.diff(flow.actions[:, :5], axis=0), axis=1)
+    approach_end = round(0.2 * hz) + round(0.6 * hz)
+    overlap = slice(approach_end - round(0.2 * hz), approach_end)
+    assert speed[overlap].min() > 0.2 * speed.max()
+
+
+def test_an_overlap_is_split_between_its_legs_at_its_middle() -> None:
+    executor, model, index = _scene()
+    result = executor.run(make_data(model, index), _swing_then_tilt(0.2))
+    hz = executor.control_hz
+    starts = {phase: result.phases.index(phase) for phase in (Phase.APPROACH, Phase.DESCEND)}
+    approach_end = starts[Phase.APPROACH] + round(0.6 * hz)
+    assert starts[Phase.DESCEND] == approach_end - round(0.2 * hz) + round(0.2 * hz) // 2
+
+
+def test_steps_outside_an_overlap_follow_each_leg_exactly() -> None:
+    executor, model, index = _scene()
+    stop = executor.run(make_data(model, index), _swing_then_tilt(0.0))
+    flow = executor.run(make_data(model, index), _swing_then_tilt(0.2))
+    hz = executor.control_hz
+    before = round(0.2 * hz) + round(0.6 * hz) - round(0.2 * hz)
+    assert np.array_equal(flow.actions[:before], stop.actions[:before])
+    after = round(0.6 * hz) - round(0.2 * hz)
+    assert np.array_equal(flow.actions[-after:, :5], stop.actions[-after:, :5])
