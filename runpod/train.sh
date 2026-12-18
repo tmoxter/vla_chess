@@ -39,6 +39,8 @@ DATASET_ROOT="${DATASET_ROOT:-}"
 # Push checkpoints and the final policy to the Hub. Off when Hub storage is full: Exp 2's run
 # crashed mid-training on a checkpoint push and again on the end-of-run push.
 HUB_PUSH="${HUB_PUSH:-true}"
+# Further arguments for cli/train_policy, e.g. its --stream-* options; split on whitespace.
+read -r -a extra_train_args <<<"${EXTRA_TRAIN_ARGS:-}"
 # Where the durable training log lives. Point this at the persistent /workspace volume (exp2.env
 # does) so a pod death does not take the loss history with it; it also survives for the MLflow
 # ingest to replay. Defaults to a sibling of the checkpoint dir.
@@ -100,4 +102,4 @@ PYTHONPATH="${POD_REPO}/src${PYTHONPATH:+:${PYTHONPATH}}" \
   --save_freq="${SAVE_FREQ}" --save_checkpoint=true --save_checkpoint_to_hub="${HUB_PUSH}" \
   --output_dir="${OUTPUT_DIR}" \
   --job_name="${JOB_NAME}" \
-  "${wandb_args[@]}" 2>&1 | tee -a "${METRICS_DIR}/train.log"
+  "${wandb_args[@]}" "${extra_train_args[@]}" 2>&1 | tee -a "${METRICS_DIR}/train.log"

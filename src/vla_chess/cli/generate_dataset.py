@@ -49,6 +49,7 @@ from vla_chess.dataset.episode import (
 )
 from vla_chess.dataset.observe import DEFAULT_FPS
 from vla_chess.dataset.start_flag import with_start_flag
+from vla_chess.dataset.stream import evict_oldest
 from vla_chess.grasp.look import LookInfeasible
 from vla_chess.grasp.solver import GRASP_HEIGHT
 from vla_chess.sim.positions import (
@@ -428,6 +429,7 @@ def generate_funnel(
     start: StartKnobs | None = None,
     variation: VariationKnobs | None = None,
     look: LookKnobs | None = None,
+    spool_keep: int | None = None,
 ) -> dict[str, object]:
     """Generate one kept episode per (move, seed slot) through the sample-then-filter funnel.
 
@@ -484,6 +486,9 @@ def generate_funnel(
             `master_seed` and the slot index, both seeing the squares past the slot's own pieces,
             and records them in the manifest. A slot no view of which is found is logged as a
             miss. None moves straight from the start and ends at rest.
+        spool_keep: When set, the captures form a spool a trainer streams from
+            (`dataset.stream`): after each kept episode this shard deletes its own oldest
+            captures beyond this many. None keeps every capture.
 
     Returns:
         The yield manifest: slots generated, kept count, and per-move attempts/kept/reject tallies.
@@ -627,6 +632,8 @@ def generate_funnel(
 
             if outcome.accepted and outcome.episode is not None and outcome.episode.frames:
                 save_capture(target_dir, outcome.episode)
+                if spool_keep is not None:
+                    evict_oldest(captures_root, spool_keep, shard)
                 kept += 1
                 stats.kept += 1
                 print(
@@ -940,6 +947,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "the move at another instead of at rest; pair it with --rest-hold for the final look",
     )
     parser.add_argument(
+        "--spool-keep",
+        type=int,
+        default=None,
+        metavar="N",
+        help="with --funnel, write the captures as a spool a trainer streams from: each shard "
+        "keeps only its N newest captures, and nothing is serialized",
+    )
+    parser.add_argument(
         "--square-pitch-jitter",
         type=float,
         default=0.0,
@@ -1209,6 +1224,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--neighbours": args.neighbours,
         "--start-spread": args.start_spread != 0.0,
         "--look": args.look,
+        "--spool-keep": args.spool_keep is not None,
         "--square-pitch-jitter": args.square_pitch_jitter != 0.0,
         "--piece-scale-jitter": args.piece_scale_jitter != 0.0,
         "--shade-jitter": args.shade_jitter != 0.0,
@@ -1322,12 +1338,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             ),
             variation=variation,
             look=LookKnobs() if args.look else None,
+            spool_keep=args.spool_keep,
         )
         print(
             f"funnel kept {manifest['kept']}/{manifest['slots']} slots; "
             f"reasons {manifest['reason_totals']}",
             flush=True,
         )
+        if args.spool_keep is not None:
+            print("a spool is streamed, not serialized", flush=True)
+            return 0
         if args.no_serialize:
             print("skipping serialization (--no-serialize)", flush=True)
             return 0

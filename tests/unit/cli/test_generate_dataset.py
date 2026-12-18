@@ -704,3 +704,24 @@ def test_serialized_episodes_carry_only_the_labels_asked_for() -> None:
 def test_the_cli_serializes_the_done_label_when_asked() -> None:
     assert generate_dataset.parse_args(["--funnel", "--done-label"]).done_label
     assert not generate_dataset.parse_args(["--funnel"]).done_label
+
+
+def test_a_spool_keeps_only_each_shards_newest_captures(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def keep_everything(
+        self: EpisodeRunner, move: MoveSpec, knobs: SampleKnobs, **_: object
+    ) -> FunnelOutcome:
+        return FunnelOutcome(episode=_held_episode(), attempts=())
+
+    monkeypatch.setattr(generate_dataset.EpisodeRunner, "run_funnel", keep_everything)
+    generate_dataset.generate_funnel(
+        [("d7", "d6")], 6, SampleKnobs(attempts=1), tmp_path, 0, 10.0, spool_keep=2
+    )
+    assert sorted(path.name for path in tmp_path.glob("ep-*")) == ["ep-0004", "ep-0005"]
+
+
+def test_the_cli_spools_only_with_the_funnel() -> None:
+    assert generate_dataset.parse_args(["--funnel", "--spool-keep", "50"]).spool_keep == 50
+    assert generate_dataset.parse_args(["--funnel"]).spool_keep is None
+    assert generate_dataset.main(["--spool-keep", "50"]) == 2

@@ -24,6 +24,12 @@ START_FLAG="${START_FLAG:?set START_FLAG to True or False}"
   echo "FATAL: START_FLAG must be True or False, got ${START_FLAG}" >&2
   exit 1
 }
+# Whether the serialized action carries the done label: True or False, matching --done-label.
+DONE_LABEL="${DONE_LABEL:-False}"
+[[ "${DONE_LABEL}" == "True" || "${DONE_LABEL}" == "False" ]] || {
+  echo "FATAL: DONE_LABEL must be True or False, got ${DONE_LABEL}" >&2
+  exit 1
+}
 SHARDS="${SHARDS:-$(nproc)}"
 SERIALIZE_SHARDS="${SERIALIZE_SHARDS:-6}"
 # Raw captures and the serialized chunks are only needed until the merge, so they default to the
@@ -71,7 +77,7 @@ for ((i = 0; i < SERIALIZE_SHARDS; i++)); do
   rm -rf "${links}" && mkdir -p "${links}"
   for ep in "${slice[@]}"; do ln -s "${ep}" "${links}/$(basename "${ep}")"; done
   "${PYTHON}" -c "from pathlib import Path; from vla_chess.cli.generate_dataset import serialize; \
-print(serialize(Path('${links}'), Path('${part}'), '${REPO_ID}', start_flag=${START_FLAG}))" \
+print(serialize(Path('${links}'), Path('${part}'), '${REPO_ID}', start_flag=${START_FLAG}, done_label=${DONE_LABEL}))" \
     >"${LOGDIR}/serialize-part${i}.log" 2>&1 &
   pids+=($!)
 done
