@@ -6,7 +6,7 @@ set -euo pipefail
 # knobs come from an env file in the repo; evaluation arguments come from STAGE1_EVAL_ARGS and
 # STAGE2_EVAL_ARGS. Prints CHAIN_<step> markers for polling and CHAIN_EXIT_<code> at the end.
 #
-#   STAGE1_ENV=runpod/m10_jit_warm.env STAGE2_ENV=runpod/m10_nb400_staged.env \
+#   STAGE1_ENV=runpod/configs/m10_jit_warm.env STAGE2_ENV=runpod/configs/m10_nb400_staged.env \
 #   STAGE1_EVAL_ARGS="--moves ... --rollouts 100" STAGE2_EVAL_ARGS="..." bash runpod/staged_chain.sh
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
