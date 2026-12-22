@@ -3,7 +3,7 @@
 - Source: https://github.com/TheRobotStudio/SO-ARM100
 - Path: `Simulation/SO101/`
 - Pinned commit: `aec17bbc256d1a7342d53aaa4950595d4c30b40d`
-- License: Apache-2.0 (see upstream repo `LICENSE`)
+- License: Apache-2.0 (copied from the pinned commit into `LICENSE`)
 
 Only `so101_new_calib.xml` (the "zero at mid-range" calibration variant, per
 `strategy-step-1.md` / `implementation-plan-step-1.md` §0) and the mesh STLs it
