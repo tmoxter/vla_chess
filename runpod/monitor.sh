@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Deterministic monitor for the RunPod Exp-2 run. SSHes into the pod, derives a single milestone
 # "token" from the logs/checkpoints, dedupes against a local state file, and prints exactly one of:
-#   NOTIFY: <human-readable message>     -> a NEW milestone worth telling Tobi about
+#   NOTIFY: <human-readable message>     -> a new milestone
 #   QUIET                                -> nothing changed since last check
 # plus, on the final milestone, it recovers the loss log locally. Exit code is always 0 unless the
 # pod is unreachable (2), so the caller can treat "can't reach pod" distinctly.
 set -uo pipefail
 
 KEY="${KEY:-$HOME/.ssh/runpod_ed25519}"
-HOST="${HOST:-69.30.85.188}"
-PORT="${PORT:-22006}"
+HOST="${HOST:?set HOST to the pod address}"
+PORT="${PORT:?set PORT to the pod SSH port}"
 STATE="${STATE:-$(dirname "$0")/.monitor_state}"
 RECOVER_DIR="${RECOVER_DIR:-$(dirname "$0")/artifacts}"
 SSH="ssh -i $KEY -p $PORT -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20"

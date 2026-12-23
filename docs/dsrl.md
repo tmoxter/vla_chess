@@ -50,7 +50,7 @@ something the frozen policy's prior can already produce; RL only chooses among i
 
 ## What replace steering did (v1)
 
-`runpod/dsrl_v1.env` steered the round 1 policy on d7->d6 with `--steer replace`, magnitude 1.5,
+`runpod/configs/dsrl_v1.env` steered the round 1 policy on d7->d6 with `--steer replace`, magnitude 1.5,
 zero fill, rewarded on placement. The frozen policy placed 30% of 50 jittered starts. The untrained
 actor's mode placed 10%, the actor after 100 training episodes 6%, and after 200 episodes 0%,
 with the arm never grasping, and the run was stopped there.

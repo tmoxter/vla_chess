@@ -43,4 +43,4 @@ was trained on shows the arm staying there.
 placed and before the arm was home, so the expert demonstrates backing off and flying home from
 wherever the policy left the arm. `--rest-hold` appends a still leg at rest to every recovery
 (`control.recovery.hold_at_rest`), so the demonstrations also show the arm staying put once the
-move is done. `runpod/dagger_v3_r1_placed.env` runs one such round from the round 1 policy.
+move is done. `runpod/configs/dagger_v3_r1_placed.env` runs one such round from the round 1 policy.

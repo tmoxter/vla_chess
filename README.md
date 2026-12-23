@@ -1,8 +1,24 @@
 ## SO-101 as a chess opponent and VLA fine-tuning and productization testbed
 
-Experimenting with hierarchical embodied agents, built on a SO-101 arm, LeRobot, and a fine-tuned VLA, currently SmolVLA. It plays physical chess against a human. It also serves as a testbed for some system 1 vs. system 2 inspired planning and execution collaboration (e.g. the planner needs tool usage to operate the chess engine) as well as affordance-weighted guidance.
+[![CI](https://github.com/tmoxter/vla_chess/actions/workflows/ci.yml/badge.svg)](https://github.com/tmoxter/vla_chess/actions/workflows/ci.yml)
+
+Experimenting with hierarchical embodied agents, built on a SO-101 arm, LeRobot, and a fine-tuned VLA, currently SmolVLA. The goal is to play physical chess against a human; everything so far runs in simulation. It also serves as a testbed for some system 1 vs. system 2 inspired planning and execution collaboration (e.g. the planner needs tool usage to operate the chess engine) as well as affordance-weighted guidance.
 
 ![The arm moving a black pawn from g6 to g5 in a Sicilian Dragon middlegame, seen from the wrist camera (left) and from the side (right)](docs/media/demo-g6g5-dragon.gif)
+
+*A demonstration by the scripted motion planner that generates the training data, not a policy rollout: g6 to g5 in a Sicilian Dragon, from the wrist camera (left) and the side (right).*
+
+## Results
+
+Closed-loop rollouts of the fine-tuned SmolVLA policy in MuJoCo, using the wrist camera only:
+
+| Task | Success | Rollouts |
+|---|---|---|
+| One pawn move, no other pieces | 100% | 100 |
+| One pawn move, random neighbouring pieces | 84% | 50 unseen boards |
+| Ten pawn moves, random neighbouring pieces | 72% | 200 unseen boards |
+
+Success means the pawn is placed when the move ends and, with neighbours, that no other piece is displaced. The [experiment history](docs/experiment-history.md) covers every run, including what did not work: weeks of training-side fixes stalled until inspecting the demonstrations showed ambiguous instructions and inconsistent grasps.
 
 ## Progress
 - Simulation environment and episode planning (mujoco)
@@ -54,3 +70,9 @@ to be active.
 
 Tests marked `slow` (CPU-expensive) and `render` (needs the osmesa software renderer) are
 opt-in and are not run by `precommit`.
+
+## License
+
+[Apache-2.0](LICENSE). The SO-101 arm model is vendored from
+[SO-ARM100](https://github.com/TheRobotStudio/SO-ARM100) under the same license; see
+[VENDORED.md](src/vla_chess/assets/so101/VENDORED.md).
